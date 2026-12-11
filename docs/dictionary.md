@@ -66,6 +66,7 @@
 用户在历史记录里手动改写一条 ASR 结果时，系统异步把 `(原文 baseline, 用户改后 edited, 当前字典)` 喂给 LLM，由模型决定是否更新字典。**入库即生效**，不进候选区，不需要用户二次确认——交给模型把控宁缺勿滥。
 
 - **触发**：history 写入 `text_edited` 后 emit `openspeech://history-text-edited`，前端订阅器调 Rust `analyze_dictionary_correction`（见 `src/lib/dictionaryAgent.ts` / `src-tauri/src/dictionary_agent/mod.rs`）。
+- **执行窗口**：agent 只在主窗跑。托盘快捷面板（quick panel）是独立 JS runtime，没有完整登录态和词典 store，在面板里编辑时通过 `openspeech://dictionary-agent-run` 转发给主窗执行；否则会被误判为未登录而静默跳过，加了词主窗也看不到。
 - **链路**：Rust 复用 `ai_refine::resolve_saas` 拿到 SaaS chat completions 端点 + fast_chat_variant；走 `/api/v1/chat/completions`，body 加 `response_format: { "type": "json_object" }` 强制模型出 JSON。
 - **Prompt 输入**：BaselineText / EditedText / CurrentDictionary（前 200 条 enabled=true，按 created_at DESC）。`docs/ai-refine.md` 里那一条 `<system-tag type="ConversationHistory">` 的格式不在此处复用，agent 用自己的 `<BaselineText> / <EditedText> / <CurrentDictionary>` 三段格式。
 - **输出 schema**：

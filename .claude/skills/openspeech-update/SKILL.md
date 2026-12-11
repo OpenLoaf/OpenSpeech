@@ -159,7 +159,7 @@ CI `fail-fast: true`：任一 platform 失败就取消其他。重跑与常用 g
 
 CI 成功后 GitHub 上只是 **draft**，但 **release job 已把 `latest.json` 传到 R2**——客户端 updater 首选 R2 / CDN，
 所以 **CI 跑完的那一刻用户就已经能收到更新**，draft 只挡住第三兜底 GitHub `/latest/download/`。
-「先停在 draft 让人测一下再放量」**做不到**；要先验证就走 `references/beta.md`（2026-11-25 v0.2.67 实测确认）。
+「先停在 draft 让人测一下再放量」**做不到**；要先验证就走 `references/beta.md`。
 仍必须 publish，让 GitHub 兜底与 Release 页一致：
 
 ```bash
@@ -173,22 +173,10 @@ R2 与 CDN 两个 host 都 200 且 ETag 一致；再找旧版客户端确认能�
 
 ---
 
-## 九、Common Mistakes（高频）
+## 九、Common Mistakes
 
-| 错误 | 正确做法 |
-|---|---|
-| **直接发后端没先发前端到 npm** | 按 §三「双仓顺序」，发后端前必须跑三方对齐检查 |
-| 主仓 `git add src/...` 报 ignored | `src/` 是独立私仓（被主仓 `.gitignore`），src 改动**只能在 `cd src/` 下提交**，远程是 `OpenLoaf/OpenSpeech-Frontend` |
-| npm publish 报 401/403/404 当成 npmjs 故障 | 99% 是 token 问题，参见 `references/frontend-npm.md` §五 |
-| 普通 npm token publish 被卡 OTP | npm 平台**强制 scoped package publish 走 2FA**，长期解：用 **Granular Access Token + 勾上 "Bypass two-factor authentication (2FA)"** |
-| `npm version` 替代 `pnpm version` | npm 不触发 `scripts.version` 的 pnpm lifecycle |
-| `git push --tags` | **只推本次 tag**；孤儿 tag 会触发多余 CI 并抢 manifest 指针，先按 `references/troubleshooting.md`「孤儿 tag」清理 |
-| CI 跑完忘了 publish draft | `/latest/download/` 不解析 draft，用户拿不到更新 |
-| 删 tag 重打来重跑 CI | 用 `gh run rerun`；删 tag 会破坏 Release 历史 |
-| publish 前没验证 `latest.json` 的 6 个 platform key | 漏一个就有平台用户拿不到更新；publish 后立刻 `curl + jq` 验 |
-| dev 模式测 updater | dev 跳过 `check()`，必须 release 包测；或托盘手动触发 |
-
-Beta / 跳 beta / R2·CDN 专属的 Common Mistakes 在对应分册末尾。
+高频错误对照表在 `references/stable-details.md`「stable 流程 Common Mistakes」，发版前过一遍；
+Beta / 跳 beta / R2·CDN 专属的在对应分册末尾。
 
 ---
 

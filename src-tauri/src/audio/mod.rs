@@ -370,17 +370,6 @@ pub(crate) fn discard_dictation_capture(session_id: &str) -> bool {
     true
 }
 
-/// 应急清场（force_stop）时清掉采集所有权与样本。
-fn clear_dictation_capture() {
-    let mut cap = dictation_capture()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if cap.take().is_some() {
-        let _ = recording_slot().lock().map(|mut slot| slot.take());
-        log::info!("[audio] dictation capture flag cleared");
-    }
-}
-
 /// callback 内调用：若当前有激活 session 则追加归一化 f32 样本；try_lock
 /// 失败就丢这一帧（对 STT 质量影响可忽略，远比阻塞 audio callback 可接受）。
 fn push_samples(data: &[f32]) {
@@ -885,6 +874,7 @@ fn analyze_recording_trim(interleaved: &[f32], sample_rate: u32, channels: u16) 
 
 struct MonitorState {
     ref_count: usize,
+    meeting_ref_count: usize,
     stop_tx: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     current_device: Option<String>,
@@ -894,6 +884,7 @@ impl MonitorState {
     const fn new() -> Self {
         Self {
             ref_count: 0,
+            meeting_ref_count: 0,
             stop_tx: None,
             thread: None,
             current_device: None,
@@ -1333,6 +1324,15 @@ const STREAM_READY_TIMEOUT: Duration = Duration::from_millis(3000);
 
 #[track_caller]
 pub fn start<R: Runtime>(app: AppHandle<R>, device_name: Option<String>) -> Result<(), String> {
+    start_input(app, device_name, false)
+}
+
+#[track_caller]
+fn start_input<R: Runtime>(
+    app: AppHandle<R>,
+    device_name: Option<String>,
+    for_meeting: bool,
+) -> Result<(), String> {
     let caller = std::panic::Location::caller();
     log::info!(
         "[audio] start() called from {}:{} device={:?}",
@@ -1371,6 +1371,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>, device_name: Option<String>) -> Resu
         let alive = guard.thread.as_ref().is_some_and(|th| !th.is_finished());
         if alive && guard.current_device == device_name {
             guard.ref_count += 1;
+            guard.meeting_ref_count += usize::from(for_meeting);
             log::info!(
                 "[audio] start: fast path (same device alive), ref_count -> {}",
                 guard.ref_count
@@ -1379,10 +1380,8 @@ pub fn start<R: Runtime>(app: AppHandle<R>, device_name: Option<String>) -> Resu
         }
     }
 
-    // 需要 (re)spawn。若 thread 已在（设备不同 / 僵尸），先停掉旧线程，**ref_count 保持不变**
-    // 替换设备——同一 caller 的引用从旧 stream 转移到新 stream，不应再 +1，否则
-    // caller 后续单次 stop() 永远减不到 0，cpal stream 不释放，macOS 状态栏麦克风
-    // 指示器（橙点）一直亮。
+    // 设备切换时把既有客户端的引用转移到新流。会议与普通客户端各自持有引用，
+    // 因此首次加入共享流的客户端仍需取得一份引用。
     let was_respawn;
     {
         let mut guard = monitor().lock().expect("monitor mutex poisoned");
@@ -1434,9 +1433,10 @@ pub fn start<R: Runtime>(app: AppHandle<R>, device_name: Option<String>) -> Resu
     }
 
     let mut guard = monitor().lock().expect("monitor mutex poisoned");
-    if !was_respawn {
+    if !was_respawn || for_meeting || guard.ref_count == guard.meeting_ref_count {
         guard.ref_count += 1;
     }
+    guard.meeting_ref_count += usize::from(for_meeting);
     guard.current_device = device_name;
     guard.stop_tx = Some(stop_tx);
     guard.thread = Some(th);
@@ -1454,10 +1454,17 @@ pub fn start<R: Runtime>(app: AppHandle<R>, device_name: Option<String>) -> Resu
 }
 
 pub fn stop() {
+    stop_input(false);
+}
+
+fn stop_input(for_meeting: bool) {
     let (tx, th, prev_ref, new_ref) = {
         let mut guard = monitor().lock().expect("monitor mutex poisoned");
         let prev = guard.ref_count;
-        if guard.ref_count > 0 {
+        if for_meeting && guard.meeting_ref_count > 0 {
+            guard.meeting_ref_count -= 1;
+            guard.ref_count -= 1;
+        } else if !for_meeting && guard.ref_count > guard.meeting_ref_count {
             guard.ref_count -= 1;
         }
         let new_ref = guard.ref_count;
@@ -1487,15 +1494,33 @@ pub fn stop() {
 /// 状态机错乱导致 stop() 无法把计数器减到 0 时，正常路径无法关闭 stream，indicator 卡死。
 /// 调用方：app boot（前端 / setup）、ExitRequested 退出回调、audio::start 检测到僵尸时。
 pub fn force_stop() {
-    // 应急清场也必须清听写采集 flag,否则 flag 悬挂 Some 会让下次按下误以为「已在采集」而不开。
-    clear_dictation_capture();
+    reset_input(false);
+}
+
+pub(crate) fn reset_input_on_window_hide() {
+    reset_input(true);
+}
+
+fn reset_input(keep_meeting: bool) {
+    let mut capture = dictation_capture()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let (tx, th, prev_ref) = {
         let mut guard = monitor().lock().expect("monitor mutex poisoned");
+        if keep_meeting && guard.meeting_ref_count > 0 {
+            return;
+        }
         let prev = guard.ref_count;
         guard.ref_count = 0;
+        guard.meeting_ref_count = 0;
         guard.current_device = None;
         (guard.stop_tx.take(), guard.thread.take(), prev)
     };
+    if capture.take().is_some() {
+        let _ = recording_slot().lock().map(|mut slot| slot.take());
+        log::info!("[audio] dictation capture flag cleared");
+    }
+    drop(capture);
     log::warn!(
         "[audio] force_stop() called: prev_ref={}, will_signal_thread={}",
         prev_ref,
@@ -1523,16 +1548,20 @@ pub fn force_stop() {
 pub async fn audio_level_start<R: Runtime>(
     app: AppHandle<R>,
     device_name: Option<String>,
+    for_meeting: Option<bool>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || start(app, device_name))
-        .await
-        .map_err(|e| format!("audio_level_start join: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        start_input(app, device_name, for_meeting.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("audio_level_start join: {e}"))?
 }
 
 #[tauri::command]
-pub async fn audio_level_stop() {
+pub async fn audio_level_stop(for_meeting: Option<bool>) {
     log::info!("[audio] audio_level_stop command received from frontend");
-    let _ = tauri::async_runtime::spawn_blocking(stop).await;
+    let _ = tauri::async_runtime::spawn_blocking(move || stop_input(for_meeting.unwrap_or(false)))
+        .await;
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -179,7 +179,10 @@ fn hide_main_window<R: Runtime>(app: &tauri::AppHandle<R>) {
     // 用 force_stop 而不是 stop()——后者要求 ref_count 已经 0，但出现这种现象的前提
     // 恰恰就是 ref_count 没被减到 0。trade-off：极少数「PTT 录音中主窗被主动 hide」
     // 场景会被掐——但 PTT 期间用户在按键 + 看 overlay，不会同时主动收主窗，实际近 0。
-    audio::force_stop();
+    // 旧版前端的会议没有独立的麦克风引用，已开始采集时也需要保留。
+    if !crate::meetings::is_capturing() {
+        audio::reset_input_on_window_hide();
+    }
 }
 
 /// 全局 toggle：可见 + 已聚焦 → 隐藏；其它一律 show + focus。

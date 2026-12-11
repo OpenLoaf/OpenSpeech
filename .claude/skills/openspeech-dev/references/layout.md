@@ -3,7 +3,7 @@
 > 只列「去哪找」，子模块的函数 / 字段 / 事件名**直接读对应文件**。新增 / 移动 `src-tauri/src/` 下的模块时同步本表。
 
 ```
-docs/                           业务规则 SSoT（见 SKILL.md「业务规则索引」）
+docs/                           业务规则 SSoT（任务 → 文件对照见 references/docs-index.md）
 src/                            前端源码（私仓 OpenSpeech-Frontend，主仓 .gitignore；详细约定见私仓
                                 openspeech-frontend skill）
 src-tauri/

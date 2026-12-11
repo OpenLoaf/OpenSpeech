@@ -34,7 +34,7 @@ description: OpenSpeech 项目（跨平台 AI 语音输入桌面应用，Tauri 2
 | 改录音 / STT / 调 SaaS realtime ASR / 改触发录音 gate / 新增直连 SaaS 链路 | 录音、STT、ASR、PCM、SaaS、未登录、saas-file、chat completions、token 过期、401、被踢登录 | `references/asr-recording.md` |
 | 发版 / 改签名 / 测 updater / 加 NSIS 语言 | 发版、签名、updater、NSIS、entitlement | `references/release.md`（执行流程走 `openspeech-update` skill） |
 | 让 Claude 自己看 / 操作运行中的 UI | 截图、看一下界面、控制 UI、读 console | `references/tauri-mcp.md` |
-| 改业务规则 / 实现新功能 | 录音状态机、快捷键策略、词典、历史、隐私、订阅 | 见下方"业务规则索引" |
+| 改业务规则 / 实现新功能 | 录音状态机、快捷键策略、词典、历史、隐私、订阅、会议 | `references/docs-index.md` |
 
 ---
 
@@ -47,7 +47,7 @@ description: OpenSpeech 项目（跨平台 AI 语音输入桌面应用，Tauri 2
 | 升降级 / 增删 **前端依赖** 或 **Rust crate / Tauri 插件** | 本文"技术栈关键约束" |
 | 变更 **目录结构**（新增 src 子目录、移动文件） | `references/layout.md` |
 | 变更 **构建脚本 / 包管理器 / 工具链** | 本文"包管理与脚本" |
-| **新增 / 重命名 / 删除 `docs/*.md`** | 本文"业务规则索引" |
+| **新增 / 重命名 / 删除 `docs/*.md`** | `references/docs-index.md` |
 | 出现一条新的、源码读不出的决策 / 跨文件协作 / 踩坑 | 找最贴近的 reference 加一行；若无对应 reference 再开 |
 
 不确定要不要更新时，默认更新。
@@ -72,7 +72,6 @@ description: OpenSpeech 项目（跨平台 AI 语音输入桌面应用，Tauri 2
 
 - **Tailwind v4**（不再走 PostCSS，入口 `src/App.css` 用 `@import "tailwindcss"`）
 - **React Router v7**（API 与 v6 不兼容，禁止降级）
-- **会议纪要复制**在本机生成。PNG 和 PDF 共用渲染链路以保留系统中文字体，Word 保留可编辑的正文。原生文件剪贴板只记录文件引用，PDF / DOCX 要在粘贴期间保留对应缓存文件。
 - **Rust edition 2024**
 - **`rdev` = `openloaf-rdev` 0.5.1（OpenLoaf 自有 fork via crates.io，crate 通过 `package = "..."` 重命名）**
   - fork 修的是 macOS event tap 在 `kCGEventTapDisabledByTimeout` / `ByUserInput` 时的自愈，解决 "按下第一次没反应、得再按一次" 偶发 bug。
@@ -136,28 +135,7 @@ description: OpenSpeech 项目（跨平台 AI 语音输入桌面应用，Tauri 2
 
 ## 业务规则索引（docs/）
 
-**代码实现前先读对应 docs 文件。** 业务规则 SSoT 在这里，本技能不复述。
-
-| 任务 | 先读 |
-|---|---|
-| 产品定位 / TypeLess 对比 | `docs/product.md` |
-| 实现或讨论任一功能 | `docs/features.md` |
-| **录音 / 快捷键触发 / 转写 / 注入** 状态机与边界 | `docs/voice-input-flow.md` |
-| 设计或改动快捷键 | `docs/hotkeys.md` |
-| 历史记录 + SQLite schema | `docs/history.md` |
-| 词典 + hints | `docs/dictionary.md` |
-| 设置页任一项 | `docs/settings.md` |
-| 数据流 / 本地存储 / 上传边界 | `docs/privacy.md` |
-| 麦克风 / 辅助功能 / Wayland 等权限 | `docs/permissions.md` |
-| 首次启动向导 | `docs/onboarding.md` |
-| 计费 / 试用 / 账户（MVP 暂缓） | `docs/subscription.md` |
-| 多 Provider / Adapter / 不登录可用 / 开源接入 | `docs/speech-providers.md` |
-| AI 改写（AI_REFINE 模式） | `docs/ai-refine.md` |
-| 云接口调用点 × 供应商能力矩阵（增删云接口必须同步） | `docs/cloud-endpoints.md` |
-| 悬浮条 / 听写卡片的交互提示气泡 | `docs/hints.md` |
-| 未落地的方案提案 | `docs/proposals/` |
-
-新增或重命名 `docs/*.md` 时回来更新此表。
+**代码实现前先读对应 `docs/*.md`**，业务规则 SSoT 在那里，本技能不复述。任务 → docs 文件的对照表在 `references/docs-index.md`。
 
 ---
 

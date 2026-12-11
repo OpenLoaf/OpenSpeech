@@ -41,6 +41,8 @@ git tag -d v0.x.y
 ```
 
 撤回会让 `/latest/download/` 立刻回退到上一个 published Release。
+**只改 GitHub 不够**：R2 上的 `latest.json`（CDN 回源同一份）仍指向被撤版本，走 R2 / CDN 的客户端照样会升级；
+止损必须同时把 R2 的 `latest.json` 换回上一版的 manifest（R2 路径布局见 `r2-cdn.md`）。
 **已经下载完替换包的客户端不会回滚**——他们已经是新版本了。
 
 ---

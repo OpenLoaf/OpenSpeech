@@ -13,7 +13,7 @@
 - **Windows 固定 100% UI 大小**：主窗口、悬浮条、Quick Panel 的设计尺寸按实际像素显示，页面缩放抵消显示器 DPI；切换 DPI 时保留用户调整后的实际窗口尺寸。不能关闭进程 DPI awareness，否则 Windows 会把整个窗口位图放大且模糊。tao 的 DPI 事件早于其自动 resize，尺寸还原必须从工作线程排入 UI 队列。macOS / Linux 继续使用 logical px。
 - **全屏被全局禁用**：
   - `tauri.conf.json` 初始 `fullscreen: false`。
-  - macOS 端 `lib.rs::disable_macos_fullscreen` 清 `FullScreenPrimary` / 加 `FullScreenNone`，绿按钮降级为 zoom。
+  - macOS 端 `macos_native.rs::disable_macos_fullscreen`（由 `lib.rs` 调用）清 `FullScreenPrimary` / 加 `FullScreenNone`，绿按钮降级为 zoom。
   - **不要**再加"进入全屏"菜单项或调 `set_fullscreen(true)`。
 
 ---
@@ -67,14 +67,15 @@
 
 ---
 
-## 悬浮录音条（透明非交互浮窗）
+## 悬浮录音条（透明、不抢焦点的浮窗）
 
-> 窗口配置 / 尺寸读 `tauri.conf.json` 的 overlay window 段。本节只写读不出的契约。
+> 窗口不在 `tauri.conf.json` 里声明：配置 / 尺寸读 `src-tauri/src/overlay/mod.rs`（`ensure_overlay` 与 `WIDTH` / `HEIGHT` 常量）。本节只写读不出的契约。
 
 - **豁免** drag region —— 不应被拖。
-- macOS 跨 Space / 全屏可见：`visible_on_all_workspaces(true)`（Tauri 2.1+）；低版本走 `objc2` 设 `collectionBehavior |= canJoinAllSpaces | fullScreenAuxiliary`。
+- macOS 跨 Space / 全屏可见：`visible_on_all_workspaces(true)`。
 - 全屏态下仍不可见时回退"靠声音兜底"，已知平台限制。
 - 尺寸由 Rust 统一处理：Windows 固定实际像素，macOS / Linux 使用 logical px；前端**不要自乘 `devicePixelRatio`**。
+- 会议悬浮条以主窗口是否隐藏或最小化为准。托盘隐藏路径清理残留麦克风时需保留会议持有的引用，包括转写连接尚在握手阶段的引用。
 
 ---
 
@@ -134,6 +135,11 @@
 
 ---
 
+## 会议纪要复制 / 导出（`src-tauri/src/meetings/summary_clipboard.rs`）
+
+- 复制与导出都在本机生成，不经服务器。PNG 和 PDF 共用同一条渲染链路，以保留系统中文字体；Word 保留可编辑正文。
+- 原生文件剪贴板只记录文件引用：PDF / DOCX 的缓存文件必须在粘贴期间保留，不能复制完就删。
+
 ## Tauri 权限关键项（`capabilities/default.json` 必显式声明）
 
 `core:default` **不含**以下，必须额外加：
@@ -168,7 +174,7 @@
 | 非机密 | `dictation.customProviders[]` 的 `id / name / vendor / tencentAppId / tencentRegion`、`dictation.activeCustomProviderId` | `~/Library/Application Support/com.openspeech.app/settings.json`（tauri-plugin-store，dev/release 同路径，identifier 都是 `com.openspeech.app`，无 `.dev` 后缀） | 同 dev |
 | 机密 | aliyun `apiKey` / 腾讯 `secretId + secretKey`，**整段 camelCase JSON** 存在 keyring entry 名 `dictation_provider_<provider-id>` 下 | `~/.openspeech/dev-secrets.json` 里的同名 key（值是 JSON 字符串，再被外层 BTreeMap 包一层） | macOS Keychain / Win Credential Manager / Linux Secret Service |
 
-代码：前端 `src/lib/secrets.ts:43-95`（`saveDictationProviderCredentials` / `loadDictationProviderCredentials`），后端 `src-tauri/src/secrets/mod.rs:138-165`（`load_dictation_provider_credentials_for_rust`）；DTO 透传见 `src/lib/dictation-provider-ref.ts` + `src-tauri/src/asr/byok.rs` —— **AppID / region 走 IPC 透传，secretId / secretKey 永远不通过 IPC**。
+代码：前端 `src/lib/secrets.ts`（`saveDictationProviderCredentials` / `loadDictationProviderCredentials`），后端 `src-tauri/src/secrets/mod.rs`（`load_dictation_provider_credentials_for_rust`）；DTO 透传见 `src/lib/dictation-provider-ref.ts` + `src-tauri/src/asr/byok.rs` —— **AppID / region 走 IPC 透传，secretId / secretKey 永远不通过 IPC**。
 
 **dev 调试 tips：**
 - 想直接看 / 改本机 dev 凭证：`cat ~/.openspeech/dev-secrets.json`，找 `dictation_provider_<id>`，value 是字符串化的 `{"vendor":"tencent","secretId":"...","secretKey":"..."}` 或 `{"vendor":"aliyun","apiKey":"..."}`。

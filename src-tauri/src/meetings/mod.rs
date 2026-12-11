@@ -33,9 +33,14 @@ use crate::asr::meeting::tencent_speaker::TencentSpeakerProvider;
 use crate::asr::meeting::{MeetingAsrProvider, MeetingEvent, MeetingSession, MeetingSessionConfig};
 use crate::audio::is_valid_date_segment;
 use crate::db;
+use crate::meetings::reconnect::{
+    ConnectFailure, OfflineNotice, OfflineOutcome, OfflineRequest, Preflight, ReconnectPolicy,
+    stay_offline_until_reconnected,
+};
 use crate::meetings::writers::{MeetingAudioWriter, MeetingTranscriptAppender};
 use crate::openloaf::{RefreshOutcome, SharedOpenLoaf, handle_session_expired};
 
+mod reconnect;
 pub mod summary_clipboard;
 mod system_audio;
 mod writers;
@@ -49,11 +54,9 @@ pub const EVENT_END: &str = "meetings://ended";
 pub const EVENT_STATUS: &str = "meetings://status";
 pub const EVENT_RECONNECTING: &str = "meetings://reconnecting";
 
-/// 网络抖动时 vendor session 退出，worker 自动重连最多这么多次后放弃。
-const RECONNECT_MAX_ATTEMPTS: u32 = 5;
-/// 重连间隔的指数退避基准；实际延时 = base * 2^attempt，最大 RECONNECT_BACKOFF_CAP。
-const RECONNECT_BACKOFF_BASE: Duration = Duration::from_millis(500);
-const RECONNECT_BACKOFF_CAP: Duration = Duration::from_secs(8);
+/// 断网后不设重连次数上限：会议继续本地录音，重连一直试到用户结束会议。
+/// 前端收到的 `max_attempts` 固定为这个值（0 = 无上限）。
+const RECONNECT_UNLIMITED: u32 = 0;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -106,16 +109,15 @@ pub enum ReconnectPhase {
     Connecting,
     /// 重连成功、新 session 已 Ready；UI 据此撤掉提示。
     Recovered,
-    /// 达到上限放弃，worker 已退出（前端会同时收到 ended/error）。
-    GaveUp,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ReconnectPayload {
     pub meeting_id: String,
     pub phase: ReconnectPhase,
-    /// 已尝试次数（首次 NetworkExit 后第一次重连为 1）。
+    /// 第几次重连（首次 NetworkExit 后第一次重连为 1）。
     pub attempt: u32,
+    /// 固定为 0：不设上限。老前端按 `attempt/max` 展示时会显示 `/0`。
     pub max_attempts: u32,
     /// 上次错误的可读消息——给 UI 选择性展示。
     pub reason: String,
@@ -460,6 +462,8 @@ fn meeting_start_impl<R: Runtime>(
     let meeting_id_for_worker = args.meeting_id.clone();
     let paused_for_worker = paused.clone();
     let provider_for_worker = provider.clone();
+    let preflight = (provider_id == crate::asr::meeting::saas::PROVIDER_ID)
+        .then(|| saas_reconnect_preflight(&app));
     let handle = thread::Builder::new()
         .name("openspeech-meetings".into())
         .spawn(move || {
@@ -471,6 +475,7 @@ fn meeting_start_impl<R: Runtime>(
                 paused_for_worker,
                 provider_for_worker,
                 session_config,
+                preflight,
                 audio_writer,
                 transcript_writer,
             )
@@ -821,18 +826,40 @@ INSERT OR IGNORE INTO history (
     Ok(true)
 }
 
+/// SaaS 重连前先确保 access token 没过期：断网时 SDK 的后台续期跑不成，
+/// 网络恢复时 token 很可能已经过期，直接握手必 401。
+fn saas_reconnect_preflight<R: Runtime>(app: &AppHandle<R>) -> Preflight {
+    let app = app.clone();
+    let ol: SharedOpenLoaf = app.state::<SharedOpenLoaf>().inner().clone();
+    Arc::new(move || {
+        match tauri::async_runtime::block_on(ol.ensure_access_token_fresh()) {
+            RefreshOutcome::Refreshed => Ok(()),
+            // 网还没通：这次不握手，等下一轮退避。
+            RefreshOutcome::Network => {
+                Err(ConnectFailure::Retry("token refresh: network/5xx".into()))
+            }
+            RefreshOutcome::AuthLost => {
+                handle_session_expired(&app, &ol);
+                Err(ConnectFailure::Fatal {
+                    code: ERR_NOT_AUTHENTICATED.into(),
+                    message: "SaaS session expired during meeting reconnect".into(),
+                })
+            }
+        }
+    })
+}
+
 // ---------- Worker：把 vendor 事件转成前端 emit ----------
 //
 // 单线程独占 session：从 audio_rx 排空所有待发音频帧，再短超时拉一个事件 emit。
 // 不持全局锁——audio fanout 的 try_lock 现在永远拿得到。
 //
-// NetworkExit 时进入 reconnect 流程（最多 RECONNECT_MAX_ATTEMPTS 次）：
-//   1) 把当前 session drop 掉
-//   2) 累计 sentence_id_offset / time_offset_ms，避免新 session 时间戳与前段重叠
-//   3) backoff 指数退避 → provider.open() 重新握手
-//   4) 等到 Ready 后回到主循环，audio_rx 期间堆积的帧丢弃（追不上的时间，gap 也没识别价值）
+// NetworkExit 时会议不结束，进入掉线续录（见 `reconnect.rs`）：
+//   1) drop 当前 session，结转 sentence_id_offset
+//   2) 麦克风帧照常写 OGG，后台按指数退避反复握手，不设次数上限
+//   3) 连上后按 OGG 实际写入时长锚定 time_offset，新 session 的字幕从这里续接
 //
-// vendor 协议层 Error（鉴权 / 引擎未授权）一律不重连，它们大概率是配置错误。
+// vendor 协议层 Error（鉴权 / 余额 / 引擎未授权）一律不重连，它们重试也没用。
 #[allow(clippy::too_many_arguments)]
 fn event_pump<R: Runtime>(
     app: AppHandle<R>,
@@ -842,15 +869,15 @@ fn event_pump<R: Runtime>(
     paused: Arc<AtomicBool>,
     provider: Arc<dyn MeetingAsrProvider>,
     config: MeetingSessionConfig,
+    preflight: Option<Preflight>,
     mut audio_writer: MeetingAudioWriter,
     mut transcript_writer: MeetingTranscriptAppender,
 ) {
     let mut sentence_id_offset: i64 = 0;
     let mut time_offset_ms: u64 = 0;
-    // 当前 session 见过的最大 sentence_id / end_ms，用来在 reconnect 时累加 offset。
+    // 当前 session 见过的最大 sentence_id / end_ms，用来在换 session 时累加 offset。
     let mut max_sid_in_session: i64 = -1;
     let mut max_end_ms_in_session: u64 = 0;
-    let mut reconnect_attempts: u32 = 0;
 
     loop {
         let exit = run_session(
@@ -867,7 +894,8 @@ fn event_pump<R: Runtime>(
             &mut transcript_writer,
         );
 
-        match exit {
+        // 掉线 / 暂停都要换 session：先 drop 旧的（关 WS），再决定怎么重连。
+        let dropped_reason = match exit {
             SessionExit::EndOfStream => {
                 finalize_writers(audio_writer, transcript_writer);
                 let _ = app.emit(EVENT_END, meeting_id.clone());
@@ -875,159 +903,118 @@ fn event_pump<R: Runtime>(
             }
             SessionExit::Error { code, message } => {
                 finalize_writers(audio_writer, transcript_writer);
-                let _ = app.emit(
-                    EVENT_ERROR,
-                    ErrorPayload {
-                        meeting_id: meeting_id.clone(),
-                        code,
-                        message,
-                    },
-                );
+                emit_error(&app, &meeting_id, code, message);
                 return;
             }
             SessionExit::NetworkExit(reason) => {
-                if reconnect_attempts >= RECONNECT_MAX_ATTEMPTS {
-                    finalize_writers(audio_writer, transcript_writer);
-                    let _ = app.emit(
-                        EVENT_RECONNECTING,
-                        ReconnectPayload {
-                            meeting_id: meeting_id.clone(),
-                            phase: ReconnectPhase::GaveUp,
-                            attempt: reconnect_attempts,
-                            max_attempts: RECONNECT_MAX_ATTEMPTS,
-                            reason: reason.clone(),
-                        },
-                    );
-                    let _ = app.emit(
-                        EVENT_ERROR,
-                        ErrorPayload {
-                            meeting_id: meeting_id.clone(),
-                            code: "network_exit".into(),
-                            message: reason,
-                        },
-                    );
-                    return;
-                }
-                // 把上轮 session 的偏移量结转到 offset，新 session 时间戳从这里继续。
-                if max_sid_in_session >= 0 {
-                    sentence_id_offset += max_sid_in_session + 1;
-                }
-                // 锚到 OGG 实际写入时长，而非 vendor end_ms（后者不含尾部静音，每次
-                // 重连/暂停都会让新段字幕 seek 越攒越早）。断网期间不写盘，故重连前后
-                // written_ms 不变，与排空丢弃的 OGG 时间线对齐。
-                time_offset_ms = audio_writer.written_ms();
-                max_sid_in_session = -1;
-                max_end_ms_in_session = 0;
-                reconnect_attempts += 1;
-
-                match attempt_reconnect(
-                    &app,
-                    &meeting_id,
-                    provider.as_ref(),
-                    &config,
-                    &paused,
-                    reconnect_attempts,
-                    &reason,
-                ) {
-                    Some(new_session) => {
-                        session = new_session;
-                        let _ = app.emit(
-                            EVENT_RECONNECTING,
-                            ReconnectPayload {
-                                meeting_id: meeting_id.clone(),
-                                phase: ReconnectPhase::Recovered,
-                                attempt: reconnect_attempts,
-                                max_attempts: RECONNECT_MAX_ATTEMPTS,
-                                reason: String::new(),
-                            },
-                        );
-                        // 排空 backoff 期间堆积的旧 PCM——前段时间已经 gap 过去了，
-                        // 灌进新 session 反而会让识别窗口跟时间戳错位。
-                        while audio_rx.try_recv().is_ok() {}
-                    }
-                    None => {
-                        finalize_writers(audio_writer, transcript_writer);
-                        let _ = app.emit(
-                            EVENT_RECONNECTING,
-                            ReconnectPayload {
-                                meeting_id: meeting_id.clone(),
-                                phase: ReconnectPhase::GaveUp,
-                                attempt: reconnect_attempts,
-                                max_attempts: RECONNECT_MAX_ATTEMPTS,
-                                reason: reason.clone(),
-                            },
-                        );
-                        let _ = app.emit(
-                            EVENT_ERROR,
-                            ErrorPayload {
-                                meeting_id: meeting_id.clone(),
-                                code: "network_exit".into(),
-                                message: reason,
-                            },
-                        );
-                        return;
-                    }
-                }
+                log::warn!("[meetings] session dropped, keep recording offline: {reason}");
+                Some(reason)
             }
-            SessionExit::Paused => {
-                // 用户暂停：关掉当前 session（drop=关 WS，避免服务端 idle 15s 后 4008
-                // 把会话判死），但不结束会议、不 finalize writers。
-                drop(session);
-                // 结转 offset：resume 时新 session 的 sid/时间戳从这里续接，与暂停前的
-                // 字幕和已落盘 OGG 对齐（暂停区间不占时间轴——麦克风此时已停采集）。
-                if max_sid_in_session >= 0 {
-                    sentence_id_offset += max_sid_in_session + 1;
-                }
-                // time_offset 不在这里结转：resume 握手窗口还会往 OGG 写真实音频，
-                // 必须等写完后用 written_ms() 锚定，否则新段字幕会比音频早握手那段时长。
-                max_sid_in_session = -1;
-                max_end_ms_in_session = 0;
+            SessionExit::Paused => None,
+        };
+        drop(session);
+        // 结转 sid：新 session 从 0 重新编号，加上 offset 才不会和前段字幕撞号。
+        // time_offset 要等新 session Ready、掉线期间的音频写完 OGG 后再按 written_ms 锚定。
+        if max_sid_in_session >= 0 {
+            sentence_id_offset += max_sid_in_session + 1;
+        }
+        max_sid_in_session = -1;
+        max_end_ms_in_session = 0;
 
-                // 等 resume（paused→false）或 stop（audio_tx 断开）。
-                let resumed = loop {
-                    if !paused.load(Ordering::Relaxed) {
-                        break true;
-                    }
-                    if let Err(TryRecvError::Disconnected) = audio_rx.try_recv() {
-                        break false;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                };
-                if !resumed {
-                    // 暂停中 stop：正常收尾结束会议。
-                    finalize_writers(audio_writer, transcript_writer);
-                    let _ = app.emit(EVENT_END, meeting_id.clone());
-                    return;
+        if dropped_reason.is_none() {
+            // 用户暂停：等 resume（paused→false）或 stop（audio_tx 断开）。
+            // 暂停时 fanout 已经丢帧，这里只用 try_recv 探测断开。
+            let resumed = loop {
+                if !paused.load(Ordering::Relaxed) {
+                    break true;
                 }
-                // resume：重建 session（无 backoff、不计 reconnect_attempts——这不是错误）。
-                match open_session_await_ready(provider.as_ref(), &config) {
-                    Some(new_session) => {
-                        session = new_session;
-                        // resume 握手窗口（最多 8s）cpal 已在采集真实音频：写盘保 OGG
-                        // 时间线连续（不灌新 session，它从 Ready 后才接帧）。
-                        while let Ok(pcm) = audio_rx.try_recv() {
-                            let _ = audio_writer.push_pcm16(&pcm);
-                        }
-                        // 锚到 OGG 实际写入时长（含上面握手期写盘）：新 session 字幕
-                        // start_ms 从这里续接，与 OGG 中新音频的位置精确对齐。
-                        time_offset_ms = audio_writer.written_ms();
-                    }
-                    None => {
-                        finalize_writers(audio_writer, transcript_writer);
-                        let _ = app.emit(
-                            EVENT_ERROR,
-                            ErrorPayload {
-                                meeting_id: meeting_id.clone(),
-                                code: "resume_failed".into(),
-                                message: "failed to reopen meeting session after resume".into(),
-                            },
-                        );
-                        return;
-                    }
+                if let Err(TryRecvError::Disconnected) = audio_rx.try_recv() {
+                    break false;
                 }
+                thread::sleep(Duration::from_millis(100));
+            };
+            if !resumed {
+                finalize_writers(audio_writer, transcript_writer);
+                let _ = app.emit(EVENT_END, meeting_id.clone());
+                return;
+            }
+        }
+
+        let is_network_drop = dropped_reason.is_some();
+        let outcome = stay_offline_until_reconnected(
+            OfflineRequest {
+                provider: &provider,
+                config: &config,
+                preflight: preflight.as_ref(),
+                audio_rx: &audio_rx,
+                paused: &paused,
+                policy: ReconnectPolicy::DEFAULT,
+                // 掉线后先退避一下再连；暂停恢复立即连。
+                first_delay: if is_network_drop {
+                    ReconnectPolicy::DEFAULT.backoff(1)
+                } else {
+                    Duration::ZERO
+                },
+                dropped_reason,
+            },
+            &mut |pcm| {
+                if let Err(e) = audio_writer.push_pcm16(pcm) {
+                    log::warn!("[meetings] audio writer push failed: {e}");
+                }
+            },
+            &mut |notice| emit_reconnect_notice(&app, &meeting_id, notice),
+        );
+        match outcome {
+            OfflineOutcome::Online(new_session) => {
+                session = new_session;
+                // 锚到 OGG 实际写入时长（含掉线 / 握手期间写盘的音频）：新 session 的
+                // 字幕 start_ms 从这里续接，与 OGG 中新音频的位置精确对齐。
+                time_offset_ms = audio_writer.written_ms();
+            }
+            OfflineOutcome::Stopped => {
+                // 断网中结束会议：正常收尾，已录音频与已识别字幕照常保存。
+                finalize_writers(audio_writer, transcript_writer);
+                let _ = app.emit(EVENT_END, meeting_id.clone());
+                return;
+            }
+            OfflineOutcome::Fatal { code, message } => {
+                finalize_writers(audio_writer, transcript_writer);
+                emit_error(&app, &meeting_id, code, message);
+                return;
             }
         }
     }
+}
+
+fn emit_error<R: Runtime>(app: &AppHandle<R>, meeting_id: &str, code: String, message: String) {
+    let _ = app.emit(
+        EVENT_ERROR,
+        ErrorPayload {
+            meeting_id: meeting_id.to_string(),
+            code,
+            message,
+        },
+    );
+}
+
+fn emit_reconnect_notice<R: Runtime>(app: &AppHandle<R>, meeting_id: &str, notice: OfflineNotice) {
+    let (phase, attempt, reason) = match notice {
+        OfflineNotice::Backoff { attempt, reason } => (ReconnectPhase::Backoff, attempt, reason),
+        OfflineNotice::Connecting { attempt } => {
+            (ReconnectPhase::Connecting, attempt, String::new())
+        }
+        OfflineNotice::Recovered { attempt } => (ReconnectPhase::Recovered, attempt, String::new()),
+    };
+    let _ = app.emit(
+        EVENT_RECONNECTING,
+        ReconnectPayload {
+            meeting_id: meeting_id.to_string(),
+            phase,
+            attempt,
+            max_attempts: RECONNECT_UNLIMITED,
+            reason,
+        },
+    );
 }
 
 /// 同时 finalize 两个 writer。一个失败不阻断另一个——OGG 文件失 EOS 仍能被 ffmpeg
@@ -1165,88 +1152,6 @@ fn run_session<R: Runtime>(
             }
         }
     }
-}
-
-/// 走完 backoff + 握手；返回 None 表示放弃（已耗尽尝试次数 / pause 中收到 stop / 握手内部 Error）。
-fn attempt_reconnect<R: Runtime>(
-    app: &AppHandle<R>,
-    meeting_id: &str,
-    provider: &dyn MeetingAsrProvider,
-    config: &MeetingSessionConfig,
-    paused: &Arc<AtomicBool>,
-    attempt: u32,
-    last_reason: &str,
-) -> Option<Box<dyn MeetingSession>> {
-    // 指数退避：base * 2^(attempt-1)，封顶 cap。attempt 从 1 开始。
-    let backoff_ms =
-        (RECONNECT_BACKOFF_BASE.as_millis() as u64).saturating_mul(1u64 << (attempt - 1).min(20));
-    let backoff = Duration::from_millis(backoff_ms.min(RECONNECT_BACKOFF_CAP.as_millis() as u64));
-
-    let _ = app.emit(
-        EVENT_RECONNECTING,
-        ReconnectPayload {
-            meeting_id: meeting_id.to_string(),
-            phase: ReconnectPhase::Backoff,
-            attempt,
-            max_attempts: RECONNECT_MAX_ATTEMPTS,
-            reason: last_reason.to_string(),
-        },
-    );
-    log::warn!(
-        "[meetings] network exit (attempt {attempt}/{RECONNECT_MAX_ATTEMPTS}): {last_reason}; backoff {backoff:?}"
-    );
-    thread::sleep(backoff);
-
-    // pause 中也照常重连——pause 不应该让会话失活；但如果用户在此期间 stop，
-    // audio_tx 已 drop，下面新 session 起来后 run_session 立刻会看到 Disconnected，
-    // 走 finish() 收尾流程，不需要在这里特判。
-    let _ = paused;
-
-    let _ = app.emit(
-        EVENT_RECONNECTING,
-        ReconnectPayload {
-            meeting_id: meeting_id.to_string(),
-            phase: ReconnectPhase::Connecting,
-            attempt,
-            max_attempts: RECONNECT_MAX_ATTEMPTS,
-            reason: String::new(),
-        },
-    );
-
-    open_session_await_ready(provider, config)
-}
-
-/// provider.open() + 轮询到首个 Ready（最多 8s）。失败 / 超时 / 握手 Error 都返回 None。
-/// reconnect（带 backoff）和 resume（暂停后重建，无 backoff）共用这段握手。
-fn open_session_await_ready(
-    provider: &dyn MeetingAsrProvider,
-    config: &MeetingSessionConfig,
-) -> Option<Box<dyn MeetingSession>> {
-    let mut session = match provider.open(config.clone()) {
-        Ok(s) => s,
-        Err(e) => {
-            log::warn!("[meetings] open failed: {e}");
-            return None;
-        }
-    };
-    // 等新一次 Ready，最多 8s——超时也算失败。
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        match session.next_event(Duration::from_millis(200)) {
-            MeetingEvent::Ready { .. } => return Some(session),
-            MeetingEvent::Error { code, message } => {
-                log::warn!("[meetings] handshake error: {code}: {message}");
-                return None;
-            }
-            MeetingEvent::NetworkExit(m) => {
-                log::warn!("[meetings] handshake network exit: {m}");
-                return None;
-            }
-            _ => continue,
-        }
-    }
-    log::warn!("[meetings] handshake timeout");
-    None
 }
 
 // ---------- 孤儿扫描 ----------
