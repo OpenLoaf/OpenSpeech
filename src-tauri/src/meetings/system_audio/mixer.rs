@@ -11,9 +11,8 @@
 //     TARGET 附近，不靠周期性丢一大段来追。
 //   - 麦克风流卡顿 / 重启导致积压超过 MAX → 直接丢到 TARGET（这段本来也已经过时了）。
 //
-// 外放回声：用外放开会时麦克风会再收一遍对方的声音，混音后同一句出现两份（相差
-// 几十毫秒）。系统声音有能量时把麦克风压低 DUCKED_MIC_GAIN，静下来 HOLD 后再恢复。
-// 戴耳机时这会让双讲期间自己的声音小一点，可接受。
+// 保留麦克风原始电平，给播放器声音留出混音余量。远端发言、提示音和音乐都可能与
+// 本机发言重叠，单靠系统声音电平无法区分扬声器回声与本机发言。
 
 use std::collections::VecDeque;
 
@@ -30,13 +29,7 @@ const MAX: usize = 500 * MS;
 /// 读取步长最大偏移量（相对 1.0）。
 const MAX_STEP_SKEW: f64 = 0.01;
 
-/// 系统声音 RMS 超过它视为「对方在说话」（约 -40 dBFS）。
-const DUCK_THRESHOLD: f32 = 0.01;
-const DUCKED_MIC_GAIN: f32 = 0.5;
-/// 系统声音静下来后保持压低多久再恢复，避免词间停顿里麦克风忽大忽小。
-const DUCK_HOLD_SAMPLES: usize = 300 * MS;
-/// 增益每采样最大变化量：约 50ms 从 1.0 过渡到 0.5，避免咔哒声。
-const GAIN_STEP: f32 = 0.5 / (50 * MS) as f32;
+const SYSTEM_GAIN: f32 = 0.75;
 
 /// 跨 chunk 连续的线性插值重采样器，给系统声音用。
 ///
@@ -83,8 +76,6 @@ pub(crate) struct Mixer {
     /// ring 头部之后的小数读取位置（0 <= read_frac < 1）。
     read_frac: f64,
     primed: bool,
-    mic_gain: f32,
-    duck_hold: usize,
 }
 
 impl Default for Mixer {
@@ -99,8 +90,6 @@ impl Mixer {
             ring: VecDeque::with_capacity(MAX + 4096),
             read_frac: 0.0,
             primed: false,
-            mic_gain: 1.0,
-            duck_hold: 0,
         }
     }
 
@@ -122,28 +111,10 @@ impl Mixer {
         }
         let sys = self.take_system(n);
 
-        let rms = (sys.iter().map(|s| s * s).sum::<f32>() / n as f32).sqrt();
-        if rms > DUCK_THRESHOLD {
-            self.duck_hold = DUCK_HOLD_SAMPLES;
-        } else {
-            self.duck_hold = self.duck_hold.saturating_sub(n);
-        }
-        let target_gain = if self.duck_hold > 0 {
-            DUCKED_MIC_GAIN
-        } else {
-            1.0
-        };
-
-        for (i, s) in sys.iter().enumerate() {
-            let b = &mut pcm16[i * 2..i * 2 + 2];
-            let mic = i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32;
-            if self.mic_gain < target_gain {
-                self.mic_gain = (self.mic_gain + GAIN_STEP).min(target_gain);
-            } else if self.mic_gain > target_gain {
-                self.mic_gain = (self.mic_gain - GAIN_STEP).max(target_gain);
-            }
-            let v = (mic * self.mic_gain + s).clamp(-1.0, 1.0);
-            b.copy_from_slice(&((v * i16::MAX as f32) as i16).to_le_bytes());
+        for (sample, playback) in pcm16.chunks_exact_mut(2).zip(sys) {
+            let mic = i16::from_le_bytes([sample[0], sample[1]]);
+            let system = (playback * SYSTEM_GAIN * f32::from(i16::MAX)) as i16;
+            sample.copy_from_slice(&mic.saturating_add(system).to_le_bytes());
         }
     }
 
@@ -238,28 +209,29 @@ mod tests {
         let mut frame = pcm16(&vec![0.0f32; 160]);
         m.mix_into_pcm16(&mut frame);
         let out = decode(&frame);
-        assert!(out.iter().all(|v| (v - 0.2).abs() < 1e-2));
+        assert!(out.iter().all(|v| (v - 0.15).abs() < 1e-3));
     }
 
-    // 系统声音有能量时麦克风被压低，防止外放回声把同一句录成两份。
     #[test]
-    fn mic_is_ducked_while_system_audio_is_loud() {
-        let mut m = Mixer::new();
-        m.push_system(&vec![0.0f32; PRIME]);
-        // 先消耗掉静音前缀，再塞入响亮的系统声音
-        let mut warm = pcm16(&vec![0.0f32; PRIME]);
-        m.mix_into_pcm16(&mut warm);
+    fn preserves_quiet_microphone_during_loud_playback() {
+        let mut mixed = Mixer::new();
+        let mut system_only = Mixer::new();
+        let system = [0.6; 160];
+        mixed.push_system(&vec![0.6; PRIME]);
+        system_only.push_system(&vec![0.6; PRIME]);
+
         for _ in 0..20 {
-            m.push_system(&vec![0.1f32; 160]);
-            let mut f = pcm16(&vec![0.4f32; 160]);
-            m.mix_into_pcm16(&mut f);
+            mixed.push_system(&system);
+            system_only.push_system(&system);
+            let mut frame = pcm16(&[0.04; 160]);
+            let mut playback = pcm16(&[0.0; 160]);
+            mixed.mix_into_pcm16(&mut frame);
+            system_only.mix_into_pcm16(&mut playback);
+
+            for (sample, playback_sample) in decode(&frame).into_iter().zip(decode(&playback)) {
+                assert!((sample - playback_sample - 0.04).abs() < 1e-4);
+            }
         }
-        let mut frame = pcm16(&vec![0.4f32; 160]);
-        m.push_system(&vec![0.1f32; 160]);
-        m.mix_into_pcm16(&mut frame);
-        let last = *decode(&frame).last().unwrap();
-        // 0.4 * 0.5 + 0.1
-        assert!((last - 0.3).abs() < 2e-2, "got {last}");
     }
 
     // 生产快于消费（时钟偏差）时，水位应被拉回 TARGET 附近而不是无限增长。

@@ -384,6 +384,31 @@ fn push_samples(data: &[f32]) {
 /// 服务端 realtimeAsr 固定按 16kHz pcm16 解码——任何源采样率必须先重采样。
 const STT_TARGET_SAMPLE_RATE: u32 = 16_000;
 
+// 预处理、下混和 VAD 都以完整的交错帧为单位。内置麦克风可能报告 3 声道，
+// 直接按 1024 个样本切块会拆开帧，让后续块把不同时间点的采样混在一起。
+fn input_chunk_samples(channels: u16) -> usize {
+    const TARGET_SAMPLES: usize = 1024;
+    let channels = usize::from(channels.max(1));
+    (TARGET_SAMPLES / channels).max(1) * channels
+}
+
+#[cfg(test)]
+#[test]
+fn keeps_three_channel_frames_aligned_during_preprocessing() {
+    let channels = 3;
+    let mut chunked: Vec<f32> = (0..900).flat_map(|_| [0.1, 0.2, -0.3]).collect();
+    let mut unchunked = chunked.clone();
+    Preprocessor::new(48_000.0, channels).process_in_place(&mut unchunked);
+
+    let mut preprocessor = Preprocessor::new(48_000.0, channels);
+    for chunk in chunked.chunks_mut(input_chunk_samples(channels)) {
+        assert_eq!(chunk.len() % usize::from(channels), 0);
+        preprocessor.process_in_place(chunk);
+    }
+
+    assert_eq!(chunked, unchunked);
+}
+
 /// callback 内调用：mono 下混 → 重采样到 16kHz → PCM16 LE bytes，丢给
 /// `stt::try_send_audio_pcm16`。stt 内部走 mpsc 进 worker 线程，跟 audio
 /// callback 解耦（SDK 的 `RealtimeSession` 自身不 Sync，不能跨线程共享）。
@@ -1072,6 +1097,7 @@ fn spawn_monitor_thread<R: Runtime>(
             // 到 16k；u16 / u32 都是 Copy，move 闭包按值捕获即可。
             let cb_channels = stream_config.channels;
             let cb_sample_rate = stream_config.sample_rate;
+            let chunk_samples = input_chunk_samples(cb_channels);
 
             // cpal 运行时致命错误（设备拔出 / 被独占 / OS 抢占）：原本只 log，
             // 导致 stream 实际死了但 audio thread 仍空转、ref_count 不减、前端不知情。
@@ -1104,15 +1130,14 @@ fn spawn_monitor_thread<R: Runtime>(
                     let mut vad_gate = VadGate::new();
                     let mut preproc = Preprocessor::new(cb_sample_rate as f32, cb_channels);
                     let voice_marker_cb = voice_marker.clone();
+                    let mut buf = vec![0.0; chunk_samples];
                     device.build_input_stream(
                         &stream_config,
                         move |data: &[f32], _: &cpal::InputCallbackInfo| {
                             // UI peak 取原始电平：用户看到的是麦克风真实输入水平
                             let p = voice_band_peak(data, cb_channels, &mut filter);
                             peak_cb.store(p.to_bits(), Ordering::Relaxed);
-                            // 栈上分块预处理：避免 callback 内堆分配
-                            let mut buf: [f32; 1024] = [0.0; 1024];
-                            for chunk in data.chunks(buf.len()) {
+                            for chunk in data.chunks(chunk_samples) {
                                 buf[..chunk.len()].copy_from_slice(chunk);
                                 let slice = &mut buf[..chunk.len()];
                                 preproc.process_in_place(slice);
@@ -1136,13 +1161,13 @@ fn spawn_monitor_thread<R: Runtime>(
                     let mut vad_gate = VadGate::new();
                     let mut preproc = Preprocessor::new(cb_sample_rate as f32, cb_channels);
                     let voice_marker_cb = voice_marker.clone();
+                    let mut buf = vec![0.0; chunk_samples];
                     device.build_input_stream(
                         &stream_config,
                         move |data: &[i16], _: &cpal::InputCallbackInfo| {
                             let scale = 1.0 / i16::MAX as f32;
                             let mut p = 0f32;
-                            let mut buf: [f32; 1024] = [0.0; 1024];
-                            for chunk in data.chunks(buf.len()) {
+                            for chunk in data.chunks(chunk_samples) {
                                 for (i, s) in chunk.iter().enumerate() {
                                     buf[i] = *s as f32 * scale;
                                 }
@@ -1173,12 +1198,12 @@ fn spawn_monitor_thread<R: Runtime>(
                     let mut vad_gate = VadGate::new();
                     let mut preproc = Preprocessor::new(cb_sample_rate as f32, cb_channels);
                     let voice_marker_cb = voice_marker.clone();
+                    let mut buf = vec![0.0; chunk_samples];
                     device.build_input_stream(
                         &stream_config,
                         move |data: &[u16], _: &cpal::InputCallbackInfo| {
                             let mut p = 0f32;
-                            let mut buf: [f32; 1024] = [0.0; 1024];
-                            for chunk in data.chunks(buf.len()) {
+                            for chunk in data.chunks(chunk_samples) {
                                 for (i, s) in chunk.iter().enumerate() {
                                     buf[i] = (*s as f32 - 32768.0) / 32768.0;
                                 }
@@ -1841,9 +1866,8 @@ pub fn audio_recording_export<R: Runtime>(
     Ok(())
 }
 
-/// 把相对的 history.audio_path 解析成磁盘绝对路径字符串。仅供 dev 模式
-/// "复制调试提示词" 使用——前端不下载文件，只是把路径粘到外部 AI 工具。
-/// 校验同 audio_recording_load，避免暴露任意路径。
+/// 把相对的 history.audio_path 解析成磁盘绝对路径，供复制路径和定位录音使用。
+/// 校验同 audio_recording_load，不读取录音文件。
 #[tauri::command]
 pub fn audio_recording_resolve<R: Runtime>(
     app: AppHandle<R>,
