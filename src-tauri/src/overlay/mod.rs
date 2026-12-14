@@ -33,6 +33,12 @@ fn pack_origin(x: i32, y: i32) -> i64 {
 // 听写 → 自定义供应商配置"）会被 ellipsis 吞掉一半。260 让 toast 字号能升到 11px、
 // description 折两行可读，pill 形态（X · 波形 · ✓）依旧不显得稀疏。
 const WIDTH: f64 = 260.0;
+static MEETING_MODE: AtomicBool = AtomicBool::new(false);
+
+fn overlay_width(meeting: bool) -> f64 {
+    if meeting { WIDTH * 2.0 } else { WIDTH }
+}
+
 // 窗口固定为"最大可能高度"——pill 36 + toast 64 + gap 4 + debug strip 28 + gap 4
 // 还留 16 px 缓冲。固定窗口尺寸可以避免 toast 出现 / debug 切换那一瞬调
 // NSWindow setContentSize 引起的整窗同步重绘（pill 看起来"闪一下刷新"）。
@@ -272,7 +278,8 @@ fn position_to_bottom_center<R: Runtime>(window: &tauri::WebviewWindow<R>) -> ta
     let logical_h = work_area.size.height as f64 / scale;
     let origin_x = work_area.position.x as f64 / scale;
     let origin_y = work_area.position.y as f64 / scale;
-    let x = origin_x + (logical_w - WIDTH) / 2.0;
+    let width = overlay_width(MEETING_MODE.load(Ordering::Relaxed));
+    let x = origin_x + (logical_w - width) / 2.0;
     let y = origin_y + logical_h - HEIGHT - BOTTOM_MARGIN;
     log::info!(
         "[overlay] (fallback) target monitor name={:?} work_area_origin=({},{}) work_area_size=({}x{}) scale={} → logical_pos=({:.1},{:.1})",
@@ -286,7 +293,7 @@ fn position_to_bottom_center<R: Runtime>(window: &tauri::WebviewWindow<R>) -> ta
         y,
     );
     #[cfg(target_os = "windows")]
-    window.set_size(crate::window::ui_size(WIDTH, HEIGHT))?;
+    window.set_size(crate::window::ui_size(width, HEIGHT))?;
     window.set_position(LogicalPosition::new(x, y).to_physical::<i32>(scale))?;
     LAST_MON_ORIGIN.store(
         pack_origin(monitor.position().x, monitor.position().y),
@@ -479,7 +486,8 @@ fn position_macos_native<R: Runtime>(
         let screen_key = pack_origin(target_frame.origin.x as i32, target_frame.origin.y as i32);
 
         let visible: NSRect = msg_send![target, visibleFrame];
-        let ns_x = visible.origin.x + (visible.size.width - WIDTH) / 2.0;
+        let width = overlay_width(MEETING_MODE.load(Ordering::Relaxed));
+        let ns_x = visible.origin.x + (visible.size.width - width) / 2.0;
         let ns_y = visible.origin.y + BOTTOM_MARGIN;
 
         if prev_key == screen_key {
@@ -558,10 +566,19 @@ fn active_monitor<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Option<Monito
 }
 
 pub fn show<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    show_mode(app, false)
+}
+
+fn show_mode<R: Runtime>(app: &AppHandle<R>, meeting: bool) -> tauri::Result<()> {
     ensure_overlay(app)?;
     if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
-        // 窗口尺寸固定（HEIGHT），show 只重定位（cursor 跨屏 / 工作区切换后底部锚点
-        // 可能变化），不再 set_size——避免 NSWindow setContentSize 引起的整窗重绘。
+        // 仅在会议条和普通条之间切换时改宽。同一屏幕也要重新计算底部中心点。
+        if MEETING_MODE.load(Ordering::Relaxed) != meeting {
+            #[cfg(not(target_os = "windows"))]
+            w.set_size(crate::window::ui_size(overlay_width(meeting), HEIGHT))?;
+            MEETING_MODE.store(meeting, Ordering::Relaxed);
+            LAST_MON_ORIGIN.store(i64::MIN, Ordering::Relaxed);
+        }
         position_to_bottom_center(&w)?;
         w.show()?;
         log::debug!("[overlay] show");
@@ -640,8 +657,8 @@ fn promote_to_nonactivating_panel<R: Runtime>(window: &tauri::WebviewWindow<R>) 
 }
 
 #[tauri::command]
-pub fn overlay_show<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    show(&app).map_err(|e| e.to_string())
+pub fn overlay_show<R: Runtime>(app: AppHandle<R>, meeting: Option<bool>) -> Result<(), String> {
+    show_mode(&app, meeting.unwrap_or(false)).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
