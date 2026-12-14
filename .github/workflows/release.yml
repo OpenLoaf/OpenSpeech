@@ -199,7 +199,13 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         # tauri.conf.json 默认 `createUpdaterArtifacts: false`（让本地 / 协作者裸跑 build 不需要 updater 私钥）；
         # 发版构建在这里临时 override 打开，CI 的 TAURI_SIGNING_PRIVATE_KEY 已注入。
-        run: pnpm tauri build ${{ matrix.args }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
+        run: |
+          config='{"bundle":{"createUpdaterArtifacts":true}}'
+          # RPM 的 Version 字段不接受 SemVer 预发布段的连字符。
+          if [[ "$RUNNER_OS" == Linux && "$GITHUB_REF_NAME" == *-beta.* ]]; then
+            config='{"bundle":{"createUpdaterArtifacts":true,"targets":["deb","appimage"]}}'
+          fi
+          pnpm tauri build ${{ matrix.args }} --config "$config"
 
       # macOS 上跑 appdmg 自打 DMG（绕开 Tauri 内置 AppleScript 路径）。.app 已经被 Tauri CLI
       # codesign + notarize + staple 了；DMG 是外壳，里面装的 .app 是已被 Apple 认证的，
