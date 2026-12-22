@@ -18,10 +18,10 @@
 //   - 与 tauri-plugin-global-shortcut 的 combo 路径一样直接驱动 `dictation::on_hotkey`，
 //     听写会话不需要区分两个来源。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rdev::{Event, EventType, Key};
 use serde::Serialize;
@@ -122,8 +122,8 @@ fn rdev_key_to_mod_side(k: Key) -> Option<ModSide> {
 /// Fn 键 Windows 没标准 VK，跳过：返回的集合不含 Fn，调用方需保留原 pressed
 /// 里 Fn 的状态（`Fn` 仅 macOS 实际可用，Windows 上从不进入 pressed）。
 ///
-/// 非 Windows 平台返回 None，调用方走原 ghost 兜底逻辑。macOS 后续可加
-/// CGEventSourceFlagsState 的实现。
+/// 非 Windows 平台返回 None。macOS 不整体覆盖，改走 `take_stale_modifiers`
+/// 只剔除卡住的键；Linux 仅靠空闲 reset 兜底。
 #[cfg(target_os = "windows")]
 fn query_real_modifier_state() -> Option<HashSet<ModSide>> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -166,6 +166,73 @@ fn query_real_modifier_state() -> Option<HashSet<ModSide>> {
 #[cfg(not(target_os = "windows"))]
 fn query_real_modifier_state() -> Option<HashSet<ModSide>> {
     None
+}
+
+/// 查询 macOS 上某个修饰键此刻是否真的按着。硬件态与会话态任一为真就算按下：
+/// 远程桌面 / 改键工具注入的按键可能只出现在会话态里。
+#[cfg(target_os = "macos")]
+fn is_modifier_down(m: ModSide) -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+    }
+    const COMBINED_SESSION_STATE: i32 = 0;
+    const HID_SYSTEM_STATE: i32 = 1;
+
+    // Carbon HIToolbox/Events.h 的 kVK_* 虚拟键码。
+    let key: u16 = match m {
+        ModSide::Meta(Side::Right) => 54,
+        ModSide::Meta(Side::Left) => 55,
+        ModSide::Shift(Side::Left) => 56,
+        ModSide::Alt(Side::Left) => 58,
+        ModSide::Ctrl(Side::Left) => 59,
+        ModSide::Shift(Side::Right) => 60,
+        ModSide::Alt(Side::Right) => 61,
+        ModSide::Ctrl(Side::Right) => 62,
+        ModSide::Fn => 63,
+    };
+    unsafe {
+        CGEventSourceKeyState(HID_SYSTEM_STATE, key)
+            || CGEventSourceKeyState(COMBINED_SESSION_STATE, key)
+    }
+}
+
+/// 没有逐键真实状态可查的平台一律视为仍按着，不做剔除。
+#[cfg(not(target_os = "macos"))]
+fn is_modifier_down(_m: ModSide) -> bool {
+    true
+}
+
+/// 按下超过这个时长才允许按系统状态剔除。回调可能因主线程繁忙而滞后，此时系统
+/// 状态已走到事件前面，刚入账的键若立即核对，快速按放的组合键会被误删。
+const STALE_CHECK_AGE: Duration = Duration::from_millis(500);
+
+/// 剔除记录为按下、实际早已松开的修饰键，返回被剔除的键。
+///
+/// 自动化工具（如 Codex 的电脑操作）会连发一串「松开全部修饰键」。这些键本来就没
+/// 按着，flags 不变，而 rdev 只在 flags 变小时才判为松开，于是全部被记成按下。
+/// 匹配要求集合完全相等，任何一个残留都会让所有纯修饰键快捷键失灵。
+fn take_stale_modifiers(
+    pressed: &mut HashSet<ModSide>,
+    pressed_at: &mut HashMap<ModSide, Instant>,
+    now: Instant,
+    is_down: impl Fn(ModSide) -> bool,
+) -> Vec<ModSide> {
+    let stale: Vec<ModSide> = pressed
+        .iter()
+        .copied()
+        .filter(|m| {
+            pressed_at
+                .get(m)
+                .is_none_or(|t| now.duration_since(*t) >= STALE_CHECK_AGE)
+                && !is_down(*m)
+        })
+        .collect();
+    for m in &stale {
+        pressed.remove(m);
+        pressed_at.remove(m);
+    }
+    stale
 }
 
 /// 把 rdev `Key` 归一化成 UI Events KeyboardEvent.code 兼容的字符串，让前端
@@ -291,6 +358,8 @@ struct ModBinding {
 pub struct ModifierOnlyState {
     bindings: Vec<ModBinding>,
     pressed: HashSet<ModSide>,
+    /// 每个修饰键最近一次按下的入账时刻，供 `take_stale_modifiers` 判断。
+    pressed_at: HashMap<ModSide, Instant>,
     active_ids: HashSet<BindingId>,
 }
 
@@ -299,6 +368,7 @@ impl Default for ModifierOnlyState {
         Self {
             bindings: Vec::new(),
             pressed: HashSet::new(),
+            pressed_at: HashMap::new(),
             active_ids: HashSet::new(),
         }
     }
@@ -427,6 +497,7 @@ pub fn start_listener<R: Runtime>(app: AppHandle<R>, state: SharedModifierOnlySt
                             s.active_ids.len()
                         );
                         s.pressed.clear();
+                        s.pressed_at.clear();
                         s.active_ids.clear();
                     }
                 }
@@ -551,6 +622,18 @@ pub fn start_listener<R: Runtime>(app: AppHandle<R>, state: SharedModifierOnlySt
                 };
 
                 if !os_synced {
+                    let now = Instant::now();
+                    let state = &mut *s;
+                    let stale = take_stale_modifiers(
+                        &mut state.pressed,
+                        &mut state.pressed_at,
+                        now,
+                        is_modifier_down,
+                    );
+                    if !stale.is_empty() {
+                        log::warn!("[modifier_only] dropped stuck modifier(s): {stale:?}");
+                    }
+
                     // rdev 在 enigo 合成事件 / cmd-tab / 空间切换 / CGEventTap 短暂掉线
                     // 期间会丢事件，且 macOS 会在 🌐/Fn 被系统消费（如切输入法）时吞掉
                     // press 只送 release。两类不一致信号只记日志、不做恢复：
@@ -577,8 +660,10 @@ pub fn start_listener<R: Runtime>(app: AppHandle<R>, state: SharedModifierOnlySt
 
                     if is_press {
                         s.pressed.insert(m);
+                        s.pressed_at.insert(m, now);
                     } else {
                         s.pressed.remove(&m);
+                        s.pressed_at.remove(&m);
                     }
                 }
 
@@ -685,4 +770,43 @@ pub fn apply(
     s.bindings = new_bindings;
     s.active_ids.clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FN: ModSide = ModSide::Fn;
+    const LEFT_CTRL: ModSide = ModSide::Ctrl(Side::Left);
+    const RIGHT_CTRL: ModSide = ModSide::Ctrl(Side::Right);
+
+    fn run(
+        keys: &[ModSide],
+        age: Duration,
+        down: &[ModSide],
+    ) -> (HashSet<ModSide>, HashSet<ModSide>) {
+        let start = Instant::now();
+        let mut pressed: HashSet<ModSide> = keys.iter().copied().collect();
+        let mut pressed_at = keys.iter().map(|m| (*m, start)).collect();
+        let stale = take_stale_modifiers(&mut pressed, &mut pressed_at, start + age, |m| {
+            down.contains(&m)
+        });
+        (pressed, stale.into_iter().collect())
+    }
+
+    /// 自动化工具留下的残留要清掉，用户真按着的 Fn 必须留下。
+    #[test]
+    fn drops_stuck_modifiers_and_keeps_held_ones() {
+        let (pressed, stale) = run(&[FN, RIGHT_CTRL], STALE_CHECK_AGE, &[FN]);
+        assert_eq!(pressed, HashSet::from([FN]));
+        assert_eq!(stale, HashSet::from([RIGHT_CTRL]));
+    }
+
+    /// 回调滞后时系统状态可能已是松开，刚按下的组合键不能被误删。
+    #[test]
+    fn keeps_recent_presses_even_if_already_released() {
+        let (pressed, stale) = run(&[FN, LEFT_CTRL], Duration::from_millis(100), &[]);
+        assert_eq!(pressed, HashSet::from([FN, LEFT_CTRL]));
+        assert!(stale.is_empty());
+    }
 }
