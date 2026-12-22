@@ -61,6 +61,7 @@
 
 - `hotkey::modifier_only::init` 在 spawn `rdev::listen` 前先用 `permissions::input_monitoring_granted()`（`IOHIDCheckAccess`，**静默不弹框**）。
 - 未授权则跳过 listen，本会话内 modifier-only 不工作。
+- **macOS 修饰键会被外部程序「卡住」**：自动化工具（实测疑似 Codex 的 Skydive）连发「松开全部修饰键」时，flags 不变，rdev 只在 flags 变小时判松开，于是全记成按下；匹配要求集合完全相等，所有纯修饰键快捷键随即失灵。现在每次事件前用 `CGEventSourceKeyState` 剔除卡住的键，且只核对按下超过 500ms 的：系统状态会领先于回调，立即核对会误删快速按放的组合键。已实测该接口能读到 `Fn`（键码 63）。
 - Onboarding 通过 `IOHIDRequestAccess` + `relaunch_app` 引导授权。
 - **为什么**：避免首启时 listen 自动触发的"Keystroke Receiving"系统弹框被随后 show 的主窗口遮挡。
 - 新增"首启即触发系统弹框"的能力（如 enigo / cpal）遵循同模式。
@@ -75,7 +76,7 @@
 - macOS 跨 Space / 全屏可见：`visible_on_all_workspaces(true)`。
 - 全屏态下仍不可见时回退"靠声音兜底"，已知平台限制。
 - 尺寸由 Rust 统一处理：Windows 固定实际像素，macOS / Linux 使用 logical px；前端**不要自乘 `devicePixelRatio`**。
-- 会议悬浮条以主窗口是否隐藏或最小化为准。托盘隐藏路径清理残留麦克风时需保留会议持有的引用，包括转写连接尚在握手阶段的引用。
+- 会议悬浮条在主窗口隐藏、最小化或失去原生焦点时显示（`isVisible` / `isMinimized` / `isFocused`）。不能用听写的 `main-focused` 事件判断，它还受路由和弹窗影响。会议模式下窗口宽度是 `WIDTH` 的两倍（`overlay_width`），只在会议条与普通条之间切换时改宽并重新居中。托盘隐藏路径清理残留麦克风时需保留会议持有的引用，包括转写连接尚在握手阶段的引用。
 
 ---
 

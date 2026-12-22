@@ -20,6 +20,8 @@ Beta 通道入口是 `releases/download/channel-beta/latest-beta.json`（一个�
 | Beta 用户 | 拉 `channel-beta/latest-beta.json` → 永远是最新 beta-or-stable |
 | 关闭 Beta 后 | SemVer 规定 `0.3.0 > 0.3.0-beta.N`，stable 高于当前 beta 时才会收到更新；stable 还停在 beta 之前则 updater 判 "已是最新"，不更新 |
 
+Linux Beta 只打 DEB 和 AppImage：RPM 的 Version 字段不接受预发布版本里的连字符，`release.yml` 遇到 `*-beta.*` tag 时会覆盖 `bundle.targets`。稳定版保留 RPM。
+
 ---
 
 ## 命令模板

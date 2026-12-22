@@ -16,7 +16,7 @@
 | 海外加速 host | R2 自定义域 `openspeech-r2.hexems.com`（硬编码于 release.yml + update_channel.rs） |
 | 国内加速 host | 腾讯云 CDN `openspeech-cdn.hexems.com`，回源 `openspeech-r2.hexems.com`（硬编码于 update_channel.rs） |
 | 老客户端兜底（已停） | 腾讯云 COS `openspeech-1329813561.cos.accelerate.myqcloud.com`：release.yml 已不再写 COS，上面的 manifest 冻结在 v0.2.29 / v0.2.30-beta.16 |
-| Bundle targets | `tauri.conf.json` `bundle.targets` = `["app","deb","rpm","appimage","nsis"]`（**无 msi** —— MSI 不接受 SemVer pre-release，且 Tauri 2 updater for Windows 走 NSIS） |
+| Bundle targets | `tauri.conf.json` `bundle.targets` = `["app","deb","rpm","appimage","nsis"]`（**无 msi** —— MSI 不接受 SemVer pre-release，且 Tauri 2 updater for Windows 走 NSIS）；Linux Beta 由 `release.yml` 覆盖为 `["deb","appimage"]` |
 | 远程仓库 | `git@github.com:OpenLoaf/OpenSpeech.git` |
 | CI workflow | `.github/workflows/release.yml`（tag `v*` 触发） |
 

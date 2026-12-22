@@ -40,7 +40,7 @@ description: >
 - Release 正文 SSoT = `docs/changelogs/{version}/zh.md`（缺失则正文回退默认占位，体验差）
 - Updater 运行时 endpoint SSoT = `src-tauri/src/update_channel.rs`（按 region × channel 4 选 1；`tauri.conf.json` 里的 `endpoints` 只是占位）
 - 分发主存储 = Cloudflare R2 bucket `openspeech`；CI 已不写 COS
-- Bundle targets **必须显式列表，无 msi**（MSI 拒收 SemVer pre-release）
+- Linux Beta 跳过 RPM（见 `references/beta.md`）。Bundle targets **必须显式列表，无 msi**（MSI 拒收 SemVer pre-release）
 
 ---
 
