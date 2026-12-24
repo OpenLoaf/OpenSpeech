@@ -5,8 +5,9 @@
 //
 // 加载路径 /overlay；前端按 window label 分流渲染 OverlayPage。
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
+use serde::{Deserialize, Serialize};
 use tauri::{
     AppHandle, LogicalPosition, Manager, Monitor, Runtime, WebviewUrl, WebviewWindowBuilder,
     utils::config::BackgroundThrottlingPolicy,
@@ -33,17 +34,56 @@ fn pack_origin(x: i32, y: i32) -> i64 {
 // 听写 → 自定义供应商配置"）会被 ellipsis 吞掉一半。260 让 toast 字号能升到 11px、
 // description 折两行可读，pill 形态（X · 波形 · ✓）依旧不显得稀疏。
 const WIDTH: f64 = 260.0;
-static MEETING_MODE: AtomicBool = AtomicBool::new(false);
-
-fn overlay_width(meeting: bool) -> f64 {
-    if meeting { WIDTH * 2.0 } else { WIDTH }
-}
 
 // 窗口固定为"最大可能高度"——pill 36 + toast 64 + gap 4 + debug strip 28 + gap 4
 // 还留 16 px 缓冲。固定窗口尺寸可以避免 toast 出现 / debug 切换那一瞬调
 // NSWindow setContentSize 引起的整窗同步重绘（pill 看起来"闪一下刷新"）。
 // pill 在 webview 内 flex justify-end 贴底，视觉位置与 36 高度时一致。
 const HEIGHT: f64 = 150.0;
+
+// 语言学习面板：译文 + 单词卡片都在里面，再高就挡住目标应用了，超出部分在面板内滚动。
+const LEARNING_WIDTH: f64 = 520.0;
+const LEARNING_HEIGHT: f64 = 400.0;
+
+/// 悬浮窗的三种尺寸。前端通过 `overlay_show` 的 `layout` 指定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum OverlayLayout {
+    Normal = 0,
+    Meeting = 1,
+    Learning = 2,
+}
+
+impl OverlayLayout {
+    fn size(self) -> (f64, f64) {
+        match self {
+            Self::Normal => (WIDTH, HEIGHT),
+            Self::Meeting => (WIDTH * 2.0, HEIGHT),
+            Self::Learning => (LEARNING_WIDTH, LEARNING_HEIGHT),
+        }
+    }
+
+    /// 学习面板收起后到窗口隐藏之前不缩回去：这时缩窗会让正在显示的录音条闪一下，
+    /// 而多出来的透明区域没有任何可见影响。隐藏时（`hide`）统一复位成普通尺寸。
+    fn next(self, requested: Self, visible: bool) -> Self {
+        if visible && self == Self::Learning && requested == Self::Normal {
+            self
+        } else {
+            requested
+        }
+    }
+}
+
+static LAYOUT: AtomicU8 = AtomicU8::new(OverlayLayout::Normal as u8);
+
+fn current_layout() -> OverlayLayout {
+    match LAYOUT.load(Ordering::Relaxed) {
+        1 => OverlayLayout::Meeting,
+        2 => OverlayLayout::Learning,
+        _ => OverlayLayout::Normal,
+    }
+}
 // pill 与可视区底（macOS 即 Dock 顶 / Win·Linux 即 taskbar 顶）的留白：
 // 正值往上抬。macOS 原 -8（pill 伸进 Dock 区域）视觉上挤兑 Dock，用户反馈太低，
 // 改 +16 让 pill 与 Dock 之间留半个 menubar 高的视觉缓冲。
@@ -248,6 +288,28 @@ fn enable_accepts_first_mouse<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSPoint {
+    x: f64,
+    y: f64,
+}
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSSize {
+    width: f64,
+    height: f64,
+}
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSRect {
+    origin: NSPoint,
+    size: NSSize,
+}
+
 fn position_to_bottom_center<R: Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
     // macOS：跳过 Tauri 抽象，自己用 NSScreen / NSEvent / setFrameOrigin: 落位。
     // 原因——tao 在 cursor_position() 里用 primary_monitor 的 scale_factor 把 NSEvent
@@ -278,9 +340,9 @@ fn position_to_bottom_center<R: Runtime>(window: &tauri::WebviewWindow<R>) -> ta
     let logical_h = work_area.size.height as f64 / scale;
     let origin_x = work_area.position.x as f64 / scale;
     let origin_y = work_area.position.y as f64 / scale;
-    let width = overlay_width(MEETING_MODE.load(Ordering::Relaxed));
+    let (width, height) = current_layout().size();
     let x = origin_x + (logical_w - width) / 2.0;
-    let y = origin_y + logical_h - HEIGHT - BOTTOM_MARGIN;
+    let y = origin_y + logical_h - height - BOTTOM_MARGIN;
     log::info!(
         "[overlay] (fallback) target monitor name={:?} work_area_origin=({},{}) work_area_size=({}x{}) scale={} → logical_pos=({:.1},{:.1})",
         monitor.name(),
@@ -292,8 +354,7 @@ fn position_to_bottom_center<R: Runtime>(window: &tauri::WebviewWindow<R>) -> ta
         x,
         y,
     );
-    #[cfg(target_os = "windows")]
-    window.set_size(crate::window::ui_size(width, HEIGHT))?;
+    window.set_size(crate::window::ui_size(width, height))?;
     window.set_position(LogicalPosition::new(x, y).to_physical::<i32>(scale))?;
     LAST_MON_ORIGIN.store(
         pack_origin(monitor.position().x, monitor.position().y),
@@ -329,27 +390,8 @@ fn position_to_bottom_center<R: Runtime>(window: &tauri::WebviewWindow<R>) -> ta
 fn position_macos_native<R: Runtime>(
     window: &tauri::WebviewWindow<R>,
 ) -> Result<bool, &'static str> {
-    use objc::runtime::Object;
+    use objc::runtime::{Object, YES};
     use objc::{class, msg_send, sel, sel_impl};
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSPoint {
-        x: f64,
-        y: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSSize {
-        width: f64,
-        height: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSRect {
-        origin: NSPoint,
-        size: NSSize,
-    }
 
     let our_pid = std::process::id() as u64;
     let prev_key = LAST_MON_ORIGIN.load(Ordering::Relaxed);
@@ -486,7 +528,7 @@ fn position_macos_native<R: Runtime>(
         let screen_key = pack_origin(target_frame.origin.x as i32, target_frame.origin.y as i32);
 
         let visible: NSRect = msg_send![target, visibleFrame];
-        let width = overlay_width(MEETING_MODE.load(Ordering::Relaxed));
+        let (width, height) = current_layout().size();
         let ns_x = visible.origin.x + (visible.size.width - width) / 2.0;
         let ns_y = visible.origin.y + BOTTOM_MARGIN;
 
@@ -506,7 +548,7 @@ fn position_macos_native<R: Runtime>(
             None => ("<none>", 0, 0.0, 0.0, 0.0, 0.0),
         };
         log::info!(
-            "[overlay] native position: frontmost=\"{}\" pid={} win_cg=({:.1},{:.1},{:.1}x{:.1}) → screen.frame.origin=({:.1},{:.1}) visibleFrame=({:.1},{:.1})/({:.1}x{:.1}) → setFrameOrigin=({:.1},{:.1})",
+            "[overlay] native position: frontmost=\"{}\" pid={} win_cg=({:.1},{:.1},{:.1}x{:.1}) → screen.frame.origin=({:.1},{:.1}) visibleFrame=({:.1},{:.1})/({:.1}x{:.1}) → setFrame=({:.1},{:.1} {}x{})",
             front_name,
             front_pid,
             win_x,
@@ -521,6 +563,8 @@ fn position_macos_native<R: Runtime>(
             visible.size.height,
             ns_x,
             ns_y,
+            width,
+            height,
         );
 
         let ns_window_ptr: *mut Object = match window.ns_window() {
@@ -530,8 +574,12 @@ fn position_macos_native<R: Runtime>(
         if ns_window_ptr.is_null() {
             return Err("ns_window() null");
         }
-        let origin = NSPoint { x: ns_x, y: ns_y };
-        let _: () = msg_send![ns_window_ptr, setFrameOrigin: origin];
+        // 位置和尺寸一次设好：hide 时尺寸档位已复位，分两步会先露出上一档大小的一帧。
+        let frame = NSRect {
+            origin: NSPoint { x: ns_x, y: ns_y },
+            size: NSSize { width, height },
+        };
+        let _: () = msg_send![ns_window_ptr, setFrame: frame display: YES];
         LAST_MON_ORIGIN.store(screen_key, Ordering::Relaxed);
         Ok(true)
     }
@@ -565,19 +613,52 @@ fn active_monitor<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Option<Monito
     Ok(monitors.into_iter().next())
 }
 
-pub fn show<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    show_mode(app, false)
+/// macOS：窗口可见时就地换尺寸，底边中心点不动。不走重新选屏，前台是 OpenSpeech 自己时
+/// 选屏会退回主屏，面板就从用户眼前跳走了。返回 false = 没拿到原生窗口，由调用方重新落位。
+#[cfg(target_os = "macos")]
+fn resize_in_place<R: Runtime>(window: &tauri::WebviewWindow<R>, layout: OverlayLayout) -> bool {
+    use objc::runtime::{Object, YES};
+    use objc::{msg_send, sel, sel_impl};
+
+    let ns_window = match window.ns_window() {
+        Ok(p) if !p.is_null() => p as *mut Object,
+        _ => return false,
+    };
+    let (width, height) = layout.size();
+    unsafe {
+        let frame: NSRect = msg_send![ns_window, frame];
+        let next = NSRect {
+            origin: NSPoint {
+                x: frame.origin.x + (frame.size.width - width) / 2.0,
+                y: frame.origin.y,
+            },
+            size: NSSize { width, height },
+        };
+        let _: () = msg_send![ns_window, setFrame: next display: YES];
+    }
+    true
 }
 
-fn show_mode<R: Runtime>(app: &AppHandle<R>, meeting: bool) -> tauri::Result<()> {
+pub fn show<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    show_layout(app, OverlayLayout::Normal)
+}
+
+fn show_layout<R: Runtime>(app: &AppHandle<R>, requested: OverlayLayout) -> tauri::Result<()> {
     ensure_overlay(app)?;
     if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
-        // 仅在会议条和普通条之间切换时改宽。同一屏幕也要重新计算底部中心点。
-        if MEETING_MODE.load(Ordering::Relaxed) != meeting {
-            #[cfg(not(target_os = "windows"))]
-            w.set_size(crate::window::ui_size(overlay_width(meeting), HEIGHT))?;
-            MEETING_MODE.store(meeting, Ordering::Relaxed);
-            LAST_MON_ORIGIN.store(i64::MIN, Ordering::Relaxed);
+        let visible = w.is_visible().unwrap_or(false);
+        let current = current_layout();
+        let next = current.next(requested, visible);
+        if next != current {
+            LAYOUT.store(next as u8, Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            let resized = visible && resize_in_place(&w, next);
+            #[cfg(not(target_os = "macos"))]
+            let resized = false;
+            if !resized {
+                // 同一屏幕也要重新计算底部中心点。
+                LAST_MON_ORIGIN.store(i64::MIN, Ordering::Relaxed);
+            }
         }
         position_to_bottom_center(&w)?;
         w.show()?;
@@ -595,6 +676,9 @@ pub fn hide<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         // 焦点屏没变，也必须重新 setFrameOrigin: 把窗口拉回正确位置；否则 native 路径会
         // 误以为"同屏可以 silent skip"，悬浮条永远卡在屏外。
         LAST_MON_ORIGIN.store(i64::MIN, Ordering::Relaxed);
+        LAYOUT.store(OverlayLayout::Normal as u8, Ordering::Relaxed);
+        // 下一次显示的可能是录音条，不能还处在「不接收点击」的状态。
+        let _ = w.set_ignore_cursor_events(false);
         log::info!("[overlay] hide invoked");
     }
     Ok(())
@@ -657,8 +741,70 @@ fn promote_to_nonactivating_panel<R: Runtime>(window: &tauri::WebviewWindow<R>) 
 }
 
 #[tauri::command]
-pub fn overlay_show<R: Runtime>(app: AppHandle<R>, meeting: Option<bool>) -> Result<(), String> {
-    show_mode(&app, meeting.unwrap_or(false)).map_err(|e| e.to_string())
+pub fn overlay_show<R: Runtime>(
+    app: AppHandle<R>,
+    layout: Option<OverlayLayout>,
+) -> Result<(), String> {
+    show_layout(&app, layout.unwrap_or(OverlayLayout::Normal)).map_err(|e| e.to_string())
+}
+
+/// 光标在悬浮窗内的位置（CSS px，左上原点）；窗口外时坐标为负或超出窗口。
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct CursorPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// 窗口比看得见的内容大得多，透明的部分照样会吃掉点击。学习面板那一档有 520×400，挡住的
+/// 正好是常放输入框的屏幕底部，所以前端在鼠标不落在内容上时打开这个开关，把点击让给后面的应用。
+#[tauri::command]
+pub fn overlay_set_click_through<R: Runtime>(
+    app: AppHandle<R>,
+    enabled: bool,
+) -> Result<(), String> {
+    match app.get_webview_window(OVERLAY_LABEL) {
+        Some(w) => w
+            .set_ignore_cursor_events(enabled)
+            .map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// 悬浮窗永远不是 key window，macOS 的 WebKit 这时不派发 hover 事件（只更新滚动条），
+/// 所以「鼠标停在面板上」只能由前端轮询这里判断。拿不到光标（如 Wayland）返回 None，
+/// 前端退回 DOM 的鼠标事件。
+#[tauri::command]
+pub fn overlay_cursor_position<R: Runtime>(app: AppHandle<R>) -> Option<CursorPoint> {
+    let w = app.get_webview_window(OVERLAY_LABEL)?;
+    #[cfg(target_os = "macos")]
+    {
+        use objc::runtime::Object;
+        use objc::{class, msg_send, sel, sel_impl};
+
+        let ns_window = w.ns_window().ok()? as *mut Object;
+        if ns_window.is_null() {
+            return None;
+        }
+        // NSEvent 与 NSWindow 用同一套全局坐标（左下原点、逻辑点），不经过 tao 的 DPI 换算。
+        unsafe {
+            let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
+            let frame: NSRect = msg_send![ns_window, frame];
+            Some(CursorPoint {
+                x: mouse.x - frame.origin.x,
+                y: frame.origin.y + frame.size.height - mouse.y,
+            })
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let cursor = app.cursor_position().ok()?;
+        let origin = w.inner_position().ok()?;
+        let scale = crate::window::ui_scale_factor(w.scale_factor().ok()?);
+        Some(CursorPoint {
+            x: (cursor.x - origin.x as f64) / scale,
+            y: (cursor.y - origin.y as f64) / scale,
+        })
+    }
 }
 
 #[tauri::command]
@@ -672,4 +818,39 @@ pub fn overlay_hide<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 #[tauri::command]
 pub fn overlay_set_height<R: Runtime>(_app: AppHandle<R>, _height: f64) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 学习面板开着时按下听写键：录音条正在显示，缩窗会闪，必须保持大窗口。
+    #[test]
+    fn learning_layout_is_kept_until_the_window_hides() {
+        let learning = OverlayLayout::Learning;
+        assert_eq!(learning.next(OverlayLayout::Normal, true), learning);
+        assert_eq!(
+            learning.next(OverlayLayout::Normal, false),
+            OverlayLayout::Normal
+        );
+        assert_eq!(
+            learning.next(OverlayLayout::Meeting, true),
+            OverlayLayout::Meeting
+        );
+    }
+
+    /// 会议条退回普通条要立即变窄，不受学习面板规则影响。
+    #[test]
+    fn other_layouts_follow_the_request() {
+        for visible in [true, false] {
+            assert_eq!(
+                OverlayLayout::Meeting.next(OverlayLayout::Normal, visible),
+                OverlayLayout::Normal
+            );
+            assert_eq!(
+                OverlayLayout::Normal.next(OverlayLayout::Learning, visible),
+                OverlayLayout::Learning
+            );
+        }
+    }
 }

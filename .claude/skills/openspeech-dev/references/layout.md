@@ -22,6 +22,7 @@ src-tauri/
 │   ├── transcribe/             文件转写 + 自定义 provider 未配齐时回退 SaaS
 │   ├── transcribe_refine/      转写 + 改写串联的分阶段错误码
 │   ├── ai_refine/              AI 改写 SSE 流（可按 task_id 中止）
+│   ├── learning/               语言学习：点词查询、朗读合成与本机缓存
 │   ├── dictionary_agent/       根据用户反复纠正信号自动补词典
 │   ├── local_asr/              本地离线模型：清单 / 下载安装 / 推理引擎 / 推理子进程 host（加模型只改 catalog.rs）
 │   ├── meetings/               会议转写会话（断线重连 + 写出）

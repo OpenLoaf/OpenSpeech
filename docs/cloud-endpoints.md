@@ -20,6 +20,8 @@
 | C2 | 短录音文件转写 (≤5min) | `transcribe_recording_file`（duration ≤5min 分支） | `src-tauri/src/transcribe/mod.rs:135` | OpenLoaf SDK `tools_v4().asr_short_ol_tl_010` (`OL-TL-010` / Qwen-Audio-3.1，热词 `vocabulary`；失败退回 `OL-TL-003`) | HTTP / base64 直传 |
 | C3 | 长录音 URL 转写 (>5min, 公网 URL) | `transcribe_long_audio_url` + `transcribe_recording_file`（>5min 分支当前未支持本地） | `src-tauri/src/transcribe/mod.rs:190 / :205` | OpenLoaf SDK `tools_v4().asr_long_ol_tl_004*` (`OL-TL-004`) | HTTP submit + 轮询 |
 | C4 | AI 文本改写 / 翻译 / 问 AI（流式） | `refine_text_via_chat_stream` | `src-tauri/src/ai_refine/mod.rs:299`（reqwest 直发） | mode=`saas`：SDK `ai().fast_chat_variant()` 选模型 + 直发 `/api/v1/chat/completions`<br>mode=`custom`：用户填的 baseUrl + keyring 中 ApiKey | HTTP SSE |
+| C4b | 学习译文点词查询 | `learning_lookup_word` | `src-tauri/src/learning/lookup.rs` | 与 C4 同一通道（`saas` / `custom`），非流式 JSON；译文本身走 C4 | HTTP |
+| C4c | 学习译文朗读 | `learning_speak` | `src-tauri/src/learning/speech.rs` | OpenLoaf SDK `tools_v4().tts_instruct_ol_tl_012` (`OL-TL-012` / Qwen-Audio-3.1-TTS-Flash)，返回的音频地址立即下载并缓存本机；无 `custom` 通道 | HTTP |
 | C5 | 用户身份 / 余额 / 订阅 | `openloaf_fetch_profile` / `openloaf_fetch_realtime_asr_pricing` | `src-tauri/src/openloaf/mod.rs:648 / :673` | SDK `user().current()` / `ai().tools_capabilities("realtimeAsrLlm")` | HTTP |
 | C6 | 登录 / 登出 / token 刷新 | `openloaf_*_login` / `openloaf_logout` / `openloaf_try_recover` | `src-tauri/src/openloaf/mod.rs:226 / :429–456 / :778` | SDK `auth().{google_start_url, wechat_start_url, exchange, bootstrap, family_revoke, logout}` | HTTP |
 | C7 | SaaS 健康探针 | `openloaf_health_check` | `src-tauri/src/openloaf/mod.rs:490` | SDK `system().health()` | HTTP |

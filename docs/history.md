@@ -27,6 +27,7 @@
 | text_edited_at | 上次手动编辑时间戳（ms）。后续异步 AI 词典分析任务挑"近期编辑"喂模型时按这列排序。NULL = 未编辑过 |
 | focus_title | **落点**前台窗口标题（如 "main.rs — vscode"），与 `target_app` 同源（成功路径取松手瞬间，无注入路径回退录音起点）；拼到 ConversationHistory 段每条历史里给模型做窗口/任务级偏置。schema v12 之前的老记录、retry、拿不到 title 时为 NULL |
 | project | 录音时前台 app 里打开的**项目目录**（绝对路径）。目前只有 Orca 能查到（其自带 CLI 的本机 RPC `worktree.ps`，见 `src-tauri/src/active_app/orca.rs`），查不到 / 其它 app = NULL。有值时 ASR 与 AI 优化上下文里的历史**按项目取**（跨 app 也算同项目），不再按 `target_app` 取——Orca 一个窗口装着多个项目、标题恒为 "Orca"。完整路径只存本机，发给模型的只有最后一段目录名。schema v21 起 |
+| learning_lang / learning_text | 语言学习的译文及其语言代码（`en` / `ja` …），两列同时有值或同时为 NULL。译文在文字输出之后才翻译完，由前端回写；规则见 [language-learning.md](./language-learning.md)。schema v23 起 |
 
 **不保存**：模型请求/响应的完整内容（仅保留最终 `text`）。
 
@@ -42,6 +43,7 @@
 | v11 | 加 `text_edited` / `text_edited_at` | 同上 |
 | v12 | 加 `focus_title` | 同上 |
 | v21 | 加 `project` | 同上 |
+| v23 | 加 `learning_lang` / `learning_text` | 同上 |
 
 老记录这两列回填策略：保持 NULL，UI 详情页按 i18n key `history.detail.{segment_mode,provider_kind}.<value>` 翻译，命中 NULL 时显示 "—"。
 
@@ -73,7 +75,8 @@
 1. 按日期分组：今天 / 昨天 / 本周 / 更早。
 2. 每条显示时间、文字预览（首行，超出截断）。
 3. 支持类型筛选：全部 / 听写 / 问 AI / 翻译。
-4. 支持文本搜索（模糊匹配 text 字段）。
+4. 支持文本搜索：模糊匹配原始文本、AI 优化后的文字、用户改过的文字、语言学习的译文、目标应用与项目名、失败原因。
+5. 有多种文字的记录可在「AI 优化 / 原始文本 / 学习语言名」之间切换，没有的那种不出现；复制的是当前显示的那一种。看译文时可以朗读。
 
 ## 操作
 

@@ -76,7 +76,10 @@
 - macOS 跨 Space / 全屏可见：`visible_on_all_workspaces(true)`。
 - 全屏态下仍不可见时回退"靠声音兜底"，已知平台限制。
 - 尺寸由 Rust 统一处理：Windows 固定实际像素，macOS / Linux 使用 logical px；前端**不要自乘 `devicePixelRatio`**。
-- 会议悬浮条在主窗口隐藏、最小化或失去原生焦点时显示（`isVisible` / `isMinimized` / `isFocused`）。不能用听写的 `main-focused` 事件判断，它还受路由和弹窗影响。会议模式下窗口宽度是 `WIDTH` 的两倍（`overlay_width`），只在会议条与普通条之间切换时改宽并重新居中。托盘隐藏路径清理残留麦克风时需保留会议持有的引用，包括转写连接尚在握手阶段的引用。
+- 会议悬浮条在主窗口隐藏、最小化或失去原生焦点时显示（`isVisible` / `isMinimized` / `isFocused`）。不能用听写的 `main-focused` 事件判断，它还受路由和弹窗影响。窗口尺寸分三档（Rust `OverlayLayout`：normal / meeting / learning），前端经 `overlay_show` 的 `layout` 指定。托盘隐藏路径清理残留麦克风时需保留会议持有的引用，包括转写连接尚在握手阶段的引用。
+- **改窗口尺寸会整窗重绘一帧**：可见内容必须先退场再换尺寸，换完再挂新内容（学习面板先等录音条淡出）。学习档撑大后到隐藏才缩回去，不在新一轮录音开始时缩，否则录音条会闪。
+- **悬浮窗收不到 hover**：它永远不是 key window，macOS 的 WebKit 不派发 mouseenter / `:hover`，只有点击有效。需要悬停效果就用 `src/pages/Overlay/cursor.ts` 轮询 `overlay_cursor_position`，不要写 `hover:` 样式后以为生效了。
+- **透明区域照样吃点击**：窗口比可见内容大多少，就挡住后面应用多少。学习档由 `useClickThrough` 在鼠标不落在内容上时把整窗设为不接收点击；新增更大的尺寸档时要一起接上，隐藏时必须复位。
 
 ---
 

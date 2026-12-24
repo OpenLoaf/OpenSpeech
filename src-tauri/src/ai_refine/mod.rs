@@ -346,24 +346,22 @@ pub(crate) async fn resolve_saas<R: Runtime>(
     })
 }
 
-fn resolve_custom(input: &RefineChatInput) -> Result<ResolvedEndpoint, String> {
-    let base = input
-        .custom_base_url
-        .as_deref()
+pub(crate) fn resolve_custom(
+    base_url: Option<&str>,
+    model: Option<&str>,
+    keyring_id: Option<&str>,
+) -> Result<ResolvedEndpoint, String> {
+    let base = base_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ERR_MISSING_CUSTOM.to_string())?
         .to_string();
-    let model = input
-        .custom_model
-        .as_deref()
+    let model = model
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ERR_MISSING_CUSTOM.to_string())?
         .to_string();
-    let keyring_id = input
-        .custom_keyring_id
-        .as_deref()
+    let keyring_id = keyring_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ERR_MISSING_CUSTOM.to_string())?
@@ -677,7 +675,11 @@ async fn run_refine_request<R: Runtime>(
                 return Err(code);
             }
         },
-        "custom" => match resolve_custom(&input) {
+        "custom" => match resolve_custom(
+            input.custom_base_url.as_deref(),
+            input.custom_model.as_deref(),
+            input.custom_keyring_id.as_deref(),
+        ) {
             Ok(r) => r,
             Err(code) => {
                 emit_error(&app, task_id.as_deref(), &code, &code);

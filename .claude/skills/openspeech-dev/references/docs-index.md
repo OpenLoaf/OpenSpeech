@@ -9,7 +9,8 @@
 | **录音 / 快捷键触发 / 转写 / 注入** 状态机与边界 | `docs/voice-input-flow.md` |
 | 设计或改动快捷键 | `docs/hotkeys.md` |
 | 历史记录 + SQLite schema | `docs/history.md` |
-| 词典 + hints | `docs/dictionary.md` |
+| 词条（代码里叫 dictionary）+ hints | `docs/dictionary.md` |
+| 语言学习：译文面板 / 点词 / 朗读 / 学习字典 | `docs/language-learning.md` |
 | 设置页任一项 | `docs/settings.md` |
 | 数据流 / 本地存储 / 上传边界 | `docs/privacy.md` |
 | 麦克风 / 辅助功能 / Wayland 等权限 | `docs/permissions.md` |

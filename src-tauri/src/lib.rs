@@ -29,6 +29,7 @@ mod http;
 mod idle;
 mod ime;
 mod inject;
+mod learning;
 mod local_asr;
 mod logging;
 #[cfg(target_os = "macos")]
@@ -501,6 +502,8 @@ pub fn run() {
             hotkey::esc_capture_stop,
             overlay::overlay_show,
             overlay::overlay_hide,
+            overlay::overlay_cursor_position,
+            overlay::overlay_set_click_through,
             overlay::overlay_set_height,
             quick_panel::quick_panel_show,
             quick_panel::quick_panel_hide,
@@ -560,6 +563,8 @@ pub fn run() {
             ai_refine::refine_text_via_chat_stream,
             dictionary_agent::analyze_dictionary_correction,
             dictionary_agent::extract_dictionary_terms,
+            learning::lookup::learning_lookup_word,
+            learning::speech::learning_speak,
             transcribe::transcribe_recording_file,
             transcribe::transcribe_long_audio_url,
             transcribe_refine::transcribe_and_refine,

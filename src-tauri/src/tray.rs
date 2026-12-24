@@ -56,7 +56,7 @@ impl Default for TrayLabels {
             mic_submenu: "Microphone".into(),
             auto_detect: "Auto-detect".into(),
             auto_detect_with_name: "Auto-detect ({{name}})".into(),
-            open_dictionary: "Dictionary".into(),
+            open_dictionary: "Terms".into(),
             check_update: "Check for updates".into(),
             quit: "Quit OpenSpeech".into(),
             stop_recording: "Stop recording".into(),

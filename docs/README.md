@@ -11,7 +11,8 @@
 | [voice-input-flow.md](./voice-input-flow.md) | 语音输入核心流程与状态机 |
 | [hotkeys.md](./hotkeys.md) | 全局快捷键规则 |
 | [history.md](./history.md) | 历史记录规则 |
-| [dictionary.md](./dictionary.md) | 词典规则 |
+| [dictionary.md](./dictionary.md) | 词条规则（提高识别准确率的自定义词） |
+| [language-learning.md](./language-learning.md) | 语言学习：译文面板、点词、朗读、学习字典 |
 | [settings.md](./settings.md) | 设置项定义 |
 | [privacy.md](./privacy.md) | 数据与隐私规则 |
 | [permissions.md](./permissions.md) | 各平台系统权限规则 |

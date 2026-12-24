@@ -1,7 +1,7 @@
 // OpenSpeech 本地数据库（SQLite，经 tauri-plugin-sql）
 //
 // 职责：
-// 1. 声明 schema 迁移：history（转写记录） / dictionary（自定义词汇）。
+// 1. 声明 schema 迁移：history（转写记录） / dictionary（词条，给识别用） / learning_words（学习字典）。
 // 2. 暴露 `recordings_dir()` —— 每次真实录音（task #13）落盘的 OGG 目录。
 //    数据库里 history.audio_path 仅存 **相对路径**：
 //    - 新版：`recordings/<yyyy-MM-dd>/<id>.ogg`（按本地日期分子目录）
@@ -377,6 +377,47 @@ CREATE INDEX IF NOT EXISTS idx_history_starred ON history(starred_at DESC) WHERE
             version: 21,
             description: "history_add_project",
             sql: "ALTER TABLE history ADD COLUMN project TEXT;",
+            kind: MigrationKind::Up,
+        },
+        // v22：学习字典——用户在译文面板里点过的单词。与 dictionary（给语音识别用的词条）
+        // 是两回事，互不读写。
+        // - term：词典原形；forms：点过的词形（JSON 数组），下次点到任一词形直接命中，不再查。
+        // - explain_lang：释义用的界面语言；切换界面语言后重新查并覆盖。
+        // - example：第一次点到它时所在的那句译文。
+        Migration {
+            version: 22,
+            description: "create_learning_words",
+            sql: r#"
+CREATE TABLE IF NOT EXISTS learning_words (
+    id             TEXT PRIMARY KEY,
+    lang           TEXT NOT NULL,
+    term           TEXT NOT NULL,
+    forms          TEXT NOT NULL,
+    phonetic       TEXT NOT NULL,
+    part_of_speech TEXT NOT NULL,
+    translation    TEXT NOT NULL,
+    explanation    TEXT NOT NULL,
+    explain_lang   TEXT NOT NULL,
+    example        TEXT,
+    lookup_count   INTEGER NOT NULL DEFAULT 1,
+    created_at     INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_learning_words_term ON learning_words(lang, LOWER(term));
+CREATE INDEX IF NOT EXISTS idx_learning_words_updated_at ON learning_words(updated_at DESC);
+"#,
+            kind: MigrationKind::Up,
+        },
+        // v23：语言学习的译文跟着听写记录走。译文在文字输出之后才翻译完，由前端回写。
+        // - learning_lang：译成了哪种语言（en / ja …）；learning_text：译文。
+        // 两列同时有值或同时为 NULL；没开语言学习、翻译失败、老记录都是 NULL。
+        Migration {
+            version: 23,
+            description: "history_add_learning_translation",
+            sql: r#"
+ALTER TABLE history ADD COLUMN learning_lang TEXT;
+ALTER TABLE history ADD COLUMN learning_text TEXT;
+"#,
             kind: MigrationKind::Up,
         },
     ]

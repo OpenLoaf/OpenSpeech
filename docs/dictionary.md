@@ -1,4 +1,7 @@
-# 词典规则
+# 词条规则
+
+> 界面上叫「词条」（en：Terms）。代码、数据表和本文其余部分沿用 dictionary / 词典的叫法，指同一个东西。
+> 「学习字典」是另一个功能，见 [language-learning.md](./language-learning.md)。
 
 ## 目的
 
