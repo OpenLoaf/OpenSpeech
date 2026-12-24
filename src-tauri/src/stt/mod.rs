@@ -548,6 +548,8 @@ fn rt007_params(
         language_hints: hint,
         vocabulary: crate::asr::vocabulary::sanitize(vocabulary),
         context: build_rt005_context(context),
+        // 上游默认只给定稿；悬浮条要边说边显示文字，必须显式打开。
+        intermediate_result_enabled: Some(true),
         ..Default::default()
     }
 }
@@ -949,6 +951,9 @@ fn handle_event<R: Runtime>(
                 if !text.is_empty() && !g.contains_key(&sentence_id) {
                     progress.tail_open.store(true, Ordering::Relaxed);
                 }
+                if g.is_empty() && !worth_showing(&text) {
+                    return false;
+                }
                 let mut s = String::new();
                 for (&sid, v) in g.iter() {
                     if sid == sentence_id {
@@ -1162,6 +1167,15 @@ pub(crate) fn finish_utterance(session_id: &str) {
     preroll_flush(&state.ctrl_tx);
     let _ = state.ctrl_tx.send(Control::Finish);
     utterance.finish_at = Some(Instant::now());
+}
+
+/// 开场的 partial 值不值得显示。麦克风会录到我们自己的开始提示音，识别服务把它听成
+/// 「嗯」或某个单字，用户还没开口悬浮条就蹦出一个字；后面的字一来上游自己会改对，定稿
+/// 不受影响。所以只有一个字、或全是语气词时先不显示，真说了「嗯」也会随定稿出现。
+fn worth_showing(text: &str) -> bool {
+    const FILLERS: &str = "嗯呃额啊哦噢喔唔哎诶欸呀哈";
+    let words: Vec<char> = text.chars().filter(|c| c.is_alphanumeric()).collect();
+    words.len() > 1 && !words.iter().all(|c| FILLERS.contains(*c))
 }
 
 /// 流结果作废、改走文件转写时调：清掉界面上的实时文字。悬浮条有实时文字就不显示
@@ -1453,6 +1467,17 @@ mod tests {
         }
     }
 
+    // 回归点：开始提示音会被识别成「嗯」/ 单字，没开口就蹦出来；正常开头不能被一起拦掉。
+    #[test]
+    fn opening_noise_is_not_shown() {
+        for noise in ["", "嗯", "嗯。", "嗯，啊", "拜"] {
+            assert!(!worth_showing(noise), "{noise:?} should stay hidden");
+        }
+        for speech in ["你来", "嗯我看看", "OK", "12"] {
+            assert!(worth_showing(speech), "{speech:?} should be shown");
+        }
+    }
+
     // 只有服务端干净收尾才采用流结果。
     #[test]
     fn utterance_accepts_only_clean_finish() {
@@ -1553,6 +1578,7 @@ mod tests {
                         let v: serde_json::Value = serde_json::from_str(&t).unwrap();
                         if v["type"] == "start" {
                             assert_eq!(v["params"]["vocabulary"]["晶振"], 4);
+                            assert_eq!(v["params"]["intermediate_result_enabled"], true);
                             vec![json!({"type":"ready","sessionId":"x","startedAt":0})]
                         } else {
                             assert_eq!(v["type"], "finish");
@@ -1580,8 +1606,10 @@ mod tests {
         (base_url, server)
     }
 
-    /// 真 SDK + 真 worker 连上假服务端，返回可直接 collect 的会话，以及错误 / 关闭事件计数。
-    fn open_against(base_url: String) -> (SessionState, Arc<AtomicI64>) {
+    /// 真 SDK + 真 worker 连上假服务端，返回可直接 collect 的会话、错误 / 关闭事件计数，
+    /// 以及推给界面的实时文字。
+    #[allow(clippy::type_complexity)]
+    fn open_against(base_url: String) -> (SessionState, Arc<AtomicI64>, Arc<Mutex<Vec<String>>>) {
         use tauri::Listener;
 
         let client = openloaf_saas::SaaSClient::new(openloaf_saas::SaaSClientConfig {
@@ -1598,6 +1626,14 @@ mod tests {
 
         let app = tauri::test::mock_app();
         let alarms = Arc::new(AtomicI64::new(0));
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        for ev in [EVENT_PARTIAL, EVENT_FINAL] {
+            let shown = shown.clone();
+            app.listen_any(ev, move |e| {
+                let text: String = serde_json::from_str(e.payload()).unwrap();
+                shown.lock().unwrap().push(text);
+            });
+        }
         for ev in [EVENT_ERROR, EVENT_CLOSED, EVENT_READY] {
             let alarms = alarms.clone();
             app.listen_any(ev, move |_| {
@@ -1626,14 +1662,14 @@ mod tests {
                 finish_at: None,
             }),
         };
-        (state, alarms)
+        (state, alarms, shown)
     }
 
     // 全链路：握手 → 推流 → Finish → final / closed → 采用结果；Finish 之后的帧不能再发出去。
     #[test]
     fn utterance_stream_end_to_end() {
         let (base_url, server) = fake_saas(false);
-        let (mut state, alarms) = open_against(base_url);
+        let (mut state, alarms, shown) = open_against(base_url);
         for _ in 0..5 {
             state.ctrl_tx.send(Control::Audio(vec![0; 3200])).unwrap();
         }
@@ -1648,6 +1684,10 @@ mod tests {
             }
         );
         assert_eq!(server.join().unwrap(), 5 * 3200);
+        // 悬浮条靠这两个事件边说边显示：先是半句，最后换成定稿。
+        let shown = shown.lock().unwrap();
+        assert_eq!(shown.first().map(String::as_str), Some("换一颗金正"));
+        assert_eq!(shown.last().map(String::as_str), Some("换一颗晶振。"));
         assert_eq!(alarms.load(Ordering::Relaxed), 0);
     }
 
@@ -1655,7 +1695,7 @@ mod tests {
     #[test]
     fn utterance_stream_lost_midway_falls_back_quietly() {
         let (base_url, server) = fake_saas(true);
-        let (mut state, alarms) = open_against(base_url);
+        let (mut state, alarms, _) = open_against(base_url);
         for _ in 0..30 {
             let _ = state.ctrl_tx.send(Control::Audio(vec![0; 3200]));
             thread::sleep(Duration::from_millis(10));

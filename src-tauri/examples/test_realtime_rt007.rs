@@ -8,8 +8,9 @@
 //!   --lang <zh|en|...>    语种提示，默认不传（上游自动判定）
 //!   --disfluency          打开口水词过滤（产品里目前不开）
 //!
-//! 每个文件输出一行 JSON：connect_ms / finish_to_final_ms / finish_to_closed_ms /
-//! close_reason / credits / text。产品以 closed 为准，final 只用来看上限。
+//! 每个文件输出一行 JSON：connect_ms / first_partial_ms（从开始说话算）/ partials /
+//! finish_to_final_ms / finish_to_closed_ms / close_reason / tail_open / credits / text。
+//! 产品以 closed 为准；tail_open=true 表示收尾时还有没定稿的半句，产品会判为不完整并回退。
 //! token 取 `~/.openspeech/dev_session.json`（过期先跑 refresh_dev_session），不打印明文。
 
 use std::collections::BTreeMap;
@@ -41,15 +42,26 @@ struct Outcome {
     close_reason: Option<String>,
     credits: Option<f64>,
     error: Option<String>,
+    first_partial_at: Option<Instant>,
+    partials: usize,
+    tail_open: bool,
 }
 
 impl Outcome {
     fn absorb(&mut self, ev: RealtimeEvent) {
         match ev {
+            RealtimeEvent::Partial {
+                sentence_id, text, ..
+            } if !text.is_empty() => {
+                self.first_partial_at.get_or_insert_with(Instant::now);
+                self.partials += 1;
+                self.tail_open |= !self.segments.contains_key(&sentence_id);
+            }
             RealtimeEvent::Final {
                 sentence_id, text, ..
             } => {
                 self.segments.insert(sentence_id, text);
+                self.tail_open = false;
                 self.last_final_at = Some(Instant::now());
             }
             RealtimeEvent::Closed {
@@ -120,6 +132,9 @@ fn run_one(
         "file": path.file_name().and_then(|n| n.to_str()),
         "audio_ms": pcm.len() as u64 / 32,
         "connect_ms": connect_ms,
+        "first_partial_ms": out.first_partial_at.map(|t| t.duration_since(start).as_millis() as u64),
+        "partials": out.partials,
+        "tail_open": out.tail_open,
         "finish_to_final_ms": since_release(out.last_final_at),
         "finish_to_closed_ms": since_release(out.closed_at),
         "close_reason": out.close_reason,
@@ -132,7 +147,11 @@ fn run_one(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut files: Vec<PathBuf> = Vec::new();
-    let mut params = RealtimeAsrOlTlRt007Params::default();
+    // 与产品一致：边说边要文字。
+    let mut params = RealtimeAsrOlTlRt007Params {
+        intermediate_result_enabled: Some(true),
+        ..Default::default()
+    };
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
