@@ -3,8 +3,8 @@ name: openspeech-update
 description: >
   OpenSpeech 发版与 OTA 推送的执行总入口：发版 / release / bump 版本号（patch、minor、major）/ 推 tag /
   出 beta 或跳过 beta / 让桌面端用户收到自动更新，以及双仓发版里前端私仓 src/ 推 npm
-  （publish frontend、npm 401 / OTP / bypass 2FA、「上一版前端没生效」补救）时都用本 skill。
-  覆盖 src/ 私仓 pnpm publish → 主仓 bump frontend 依赖 → 提交 → changelog → pnpm version →
+  （publish frontend、npm 发布被拒 404、「上一版前端没生效」补救）时都用本 skill。
+  覆盖 src/ 私仓推 tag 自动发 npm → 主仓 bump frontend 依赖 → 提交 → changelog → pnpm version →
   推 tag → 监控 CI → publish draft Release 的完整顺序与每步影响面。硬约束：前端 npm 包必须先于后端 bump
   发到 npm，否则 CI 打出带老前端的空版本；不要凭印象推 tag，检查步骤必须按序跑完。
   开发期的签名 / updater 原理问题看 openspeech-dev。
@@ -19,7 +19,7 @@ description: >
 ## 一、链路速览
 
 ```
-[src/ 私仓] 改前端 → bump src/package.json → pnpm publish → npm 上有新 frontend
+[src/ 私仓] 改前端 → bump src/package.json → 推 tag → Actions 自动发 npm → npm 上有新 frontend
    ↓
 [主仓] 改 package.json frontend 依赖到新版 → pnpm install 同步 lockfile
    ↓
@@ -58,7 +58,7 @@ description: >
 | 「只改 Release 正文」「修 changelog 不发版」 | 单独编辑 release notes | `references/troubleshooting.md` |
 | 国内下载慢 / R2 / CDN / manifest 指哪儿 / updater 日志 / 回源 | R2 + CDN 分发链路 | `references/r2-cdn.md` |
 | 改 release.yml / SDK 升级 / 排查 CI / Secrets | 架构层面 | `references/architecture.md` |
-| 前端 npm publish 报错 / token 401 / OTP 拦截 / 「上一版前端没生效要补救」 | 双仓发版 / npm 凭据 | `references/frontend-npm.md` |
+| 前端 npm 发布失败 / Trusted Publisher 授权 / 「上一版前端没生效要补救」 | 双仓发版 / npm 凭据 | `references/frontend-npm.md` |
 | 「src 下的也要发」「全量发」「前端也要推」 | 双仓同步发版 | 本文件 §三 + `references/frontend-npm.md` |
 
 **含糊不清时**：先跑 §三 的前几条命令把现状摆给用户，再问要不要发版、bump 哪段、走哪个通道。
@@ -84,12 +84,12 @@ git log --oneline -5 && git tag -l 'v*' | tail -5
 **CI 跑 `pnpm install --frozen-lockfile` 只从 npm 拉 lockfile 锁定的 frontend 版本，不读 `src/` 目录。**
 顺序搞反 → desktop bundle 跑老前端 → 本版 changelog 承诺全没生效，只能 bump 下一版重发。
 
-- `src/` 有改动：按 `references/frontend-npm.md` §四 在 `src/` 内提交、bump、`pnpm publish`，publish 输出必须看到
-  `+ @openloaf/openspeech-frontend@x.y.z`，再 `npm view <pkg>@<ver>` 独立验证；然后主仓改 devDependencies → `pnpm install`。
+- `src/` 有改动：按 `references/frontend-npm.md` §四 在 `src/` 内提交、bump、推 `v<版本>` tag，由 GitHub Actions 自动发布；
+  再用 `npm view <pkg>@<ver>` 等到真的能查到（可能要几分钟）；然后主仓改 devDependencies → `pnpm install`。
 - `src/` 没改动也不能跳：仍要确认主仓引用的版本在 npm 上存在。
 - **发后端 bump 前必跑三方对齐检查**（主仓 package.json / pnpm-lock.yaml / npm registry 三者相等），脚本见
   `references/frontend-npm.md` §六；不对齐不许往下走。
-- npm token / OTP / 401 / 403 / `Bash(npm *)` 白名单等错误诊断见 `references/frontend-npm.md` §三、§五。
+- 发布凭据与错误诊断见 `references/frontend-npm.md` §三、§五。
 
 ---
 

@@ -19,6 +19,9 @@ gh run rerun <run-id> --failed --repo OpenLoaf/OpenSpeech
 gh run rerun <run-id> --repo OpenLoaf/OpenSpeech
 ```
 
+某个平台显示 `cancelled`、注释是 `job was not acquired by Runner` = GitHub 那类机器不够用（macOS ARM64 遇到过），
+与代码无关，用 `--failed` 只重跑它即可，其他平台的产物会保留。
+
 **不要为了重跑而删 tag 再重打**——会给已经下载过 latest.json 的客户端造成混乱，
 且 GitHub Release 历史会断。
 

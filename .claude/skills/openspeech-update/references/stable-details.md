@@ -100,8 +100,7 @@ dev 模式 `import.meta.env.DEV === true` 跳过启动检查，只能托盘手�
 |---|---|
 | **直接发后端没先发前端到 npm** | 按 SKILL.md §三「双仓顺序」，发后端前必须跑三方对齐检查 |
 | 主仓 `git add src/...` 报 ignored | `src/` 是独立私仓（被主仓 `.gitignore`），src 改动**只能在 `cd src/` 下提交**，远程是 `OpenLoaf/OpenSpeech-Frontend` |
-| npm publish 报 401/403/404 当成 npmjs 故障 | 99% 是 token 问题，参见 `frontend-npm.md` §五 |
-| 普通 npm token publish 被卡 OTP | npm 平台**强制 scoped package publish 走 2FA**，长期解：用 **Granular Access Token + 勾上 "Bypass two-factor authentication (2FA)"** |
+| 前端发布报 404 当成 npmjs 故障 | 多半是 Trusted Publisher 授权没匹配上，见 `frontend-npm.md` §三、§五 |
 | `npm version` 替代 `pnpm version` | npm 不触发 `scripts.version` 的 pnpm lifecycle |
 | `git push --tags` | **只推本次 tag**；孤儿 tag 会触发多余 CI 并抢 manifest 指针，先按 `troubleshooting.md`「孤儿 tag」清理 |
 | 以为 draft 能挡住用户 | release job 已把 `latest.json` 传到 R2，走 R2 / CDN 的客户端 CI 跑完即可升级；要先验证只能走 `beta.md` |

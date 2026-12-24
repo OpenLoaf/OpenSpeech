@@ -28,7 +28,7 @@ OpenSpeech 桌面端实际由两部分组成，分属**两个 git 仓**：
    ↓
 ② src/package.json bump（手改或 npm version）
    ↓
-③ 在 src/ 跑 pnpm publish → npm registry 出现 @openloaf/openspeech-frontend@N+1
+③ 在 src/ 推 tag v<版本> → GitHub Actions 自动发布 → npm registry 出现 @openloaf/openspeech-frontend@N+1
    ↓
 ④ 主仓 package.json 把 devDependencies."@openloaf/openspeech-frontend" 改成 N+1
    ↓
@@ -50,57 +50,23 @@ OpenSpeech 桌面端实际由两部分组成，分属**两个 git 仓**：
 
 ---
 
-## 三、首次配置（一次性，配好以后免输 OTP）
+## 三、发布凭据：Trusted Publishing（2026-12-24 起）
 
-### 3.1 npm token
+前端包由 `OpenSpeech-Frontend` 仓的 `.github/workflows/publish.yml` 发布，用 OIDC 短期凭据，**本机和 GitHub 都不存 npm token**。
+npm 在 2027 年 1 月停用可免 2FA 直接发布的 token，不要再退回「生成 bypass-2FA token + 本机 publish」。
 
-OpenSpeech 在用 `org-hex` 账号下的 `@openloaf` org（npmjs.com）。
+npm 包设置（<https://www.npmjs.com/package/@openloaf/openspeech-frontend/access>）里登记的 Trusted Publisher：
 
-- npm 平台对 scoped package（`@openloaf/...`）**强制要求 publish 时通过 2FA**
-- 即使账号关闭 2FA、org 没开 enforcement，**这一层平台策略也绕不掉**
-- 自动化场景的唯一解：**用 Granular Access Token 并勾上 "Bypass two-factor authentication (2FA)" Security setting**
+| 项 | 值 |
+|---|---|
+| Organization / Repository | `OpenLoaf` / `OpenSpeech-Frontend`（区分大小写） |
+| Workflow filename | `publish.yml` |
+| Environment | 空 |
+| Allowed actions | `npm publish`（新建时默认不勾，不勾只能 stage，要人工批准） |
 
-生成步骤（npm 账号 owner 操作）：
-
-1. 账号必须先**启用 2FA**（npm 要求生成 bypass token 的前提）：https://www.npmjs.com/settings/<账号>/profile → Enable 2FA
-2. https://www.npmjs.com/settings/<账号>/tokens → Generate New Token → **Granular Access Token**
-   - Name: `openspeech-frontend-publish`
-   - Expiration: 1 年（或更长）
-   - Packages and scopes: `@openloaf` scope 整个 → **Read and write**
-   - **Security settings 区域勾选 "Bypass two-factor authentication (2FA)"**
-3. 复制 token
-
-### 3.2 ~/.npmrc
-
-```ini
-registry=https://registry.npmmirror.com/
-//registry.npmjs.org/:_authToken=npm_<你的 bypass-2FA token>
-```
-
-第一行：默认走淘宝镜像（国内下载快）。
-第二行：**专门给 npmjs.org 配 token**（项目 `.npmrc` 里 `@openloaf:registry=https://registry.npmjs.org/` 强制 `@openloaf` 走官方源，这个 token 就用在这里）。
-
-验证：
-
-```bash
-npm whoami --registry https://registry.npmjs.org
-# 期望输出: org-hex（或你的账号）
-# 401 / Unauthorized → token 失效，回 3.1 重生成
-```
-
-### 3.3 Claude Code 白名单
-
-`.claude/settings.local.json` 加：
-
-```json
-{
-  "permissions": {
-    "allow": ["Bash(npm *)"]
-  }
-}
-```
-
-否则 Claude Code 跑 `npm publish` 会被 auto mode 当成「向公开 npm 发布」hard block。加了白名单后 `Bash(npm publish)` 直接放行。
+- 上面任何一项变了（仓库改名、workflow 改文件名），都要在 npm 上**删掉重建**，已有的不能改。
+- **重建后 2 天内必须成功发布一次，否则作废**。没有要发的版本时，用 `x.y.z-ci.N` 这种版本验证：单独拉一份仓库改版本号、打 tag、只推 tag，会进 `ci` dist-tag，不影响 `latest` / `beta`。
+- `src/package.json` 的 `repository.url` 必须指向该仓库，npm 会核对。
 
 ---
 
@@ -124,16 +90,15 @@ git add <new-files>
 git commit -m "chore(release): 0.2.40 — <简要说明>"
 git push origin main
 
-# ④ Publish 到 npm
-pnpm publish --no-git-checks
-# 看到 + @openloaf/openspeech-frontend@0.2.40 = 成功
+# ④ 打 tag 触发自动发布（tag 必须等于 v + package.json 版本，不等会直接失败）
+git tag -a v0.2.40 -m "v0.2.40" && git push origin v0.2.40
+gh run list --repo OpenLoaf/OpenSpeech-Frontend --limit 1     # 约 1 分钟跑完
 
-# ⑤ 立即用独立请求验证 npm registry 真的有了
-npm view @openloaf/openspeech-frontend@0.2.40 --registry https://registry.npmjs.org
-# 没报错就 OK
+# ⑤ 等 npm 真的能查到（发布成功后还要处理几分钟，2026-12-24 实测约 4 分钟，期间查询是 404）
+npm view @openloaf/openspeech-frontend@0.2.40 version --prefer-online --registry https://registry.npmjs.org
 ```
 
-> **`prepublishOnly` 钩子会自动跑 `pnpm install --frozen-lockfile && pnpm build`**，dist 会被刷新到最新代码。**不要手动跑 build 然后用脏 dist publish**。
+> dist-tag 由版本号决定：正式版 → `latest`，`-beta.N` → `beta`。构建和测试都在 CI 上从干净的仓库跑，**`src/` 里的代码不能引用外层主仓的文件**（如 `../../package.json`），本机能过、CI 会失败。
 
 ---
 
@@ -141,14 +106,11 @@ npm view @openloaf/openspeech-frontend@0.2.40 --registry https://registry.npmjs.
 
 | 错误 | 含义 | 处理 |
 |---|---|---|
-| `401 Unauthorized - GET /-/whoami` | token 失效 / 过期 / 被吊销 | 重生成 bypass-2FA token（§3.1），更新 ~/.npmrc |
-| `404 Not Found - PUT /@openloaf%2f...` | token 没有 `@openloaf` scope 的写权限，或 token 失效 | 同上 |
-| `403 Forbidden ... Two-factor authentication ... is required` | 用了普通 token，没勾 bypass 2FA | 重生成时**勾上 "Bypass two-factor authentication (2FA)"** |
-| `EOTP ... requires a one-time password` | token 没勾 bypass 2FA，npm 要求当场输入 OTP | 同上；若要立刻发版可 `pnpm publish --otp=<6 位>` 临时绕过 |
+| CI 的 Publish 步骤报 `404 Not Found - PUT /@openloaf%2f...` | npm 没匹配到 Trusted Publisher：没建 / 已过期 / 仓库名或文件名不一致 / 没勾 `npm publish` | 对照 §三 的表核对；修好后 `gh run rerun <id> --failed --repo OpenLoaf/OpenSpeech-Frontend` |
+| CI 报 `tag ... does not match package.json version` | 忘了 bump 或 tag 打错 | 改对版本后重新打 tag |
 | `npm error EPUBLISHCONFLICT` / `cannot publish over the previously published versions` | 这个版本号已经发过了 | 改 `src/package.json` bump 一档再试 |
-| Claude Code 报「Create Public Surface hard block」 | `.claude/settings.local.json` 没加 `Bash(npm *)` 白名单 | 加上（§3.3） |
-| `npm ERR! 404` 在 `pnpm install` 时（主仓） | 主仓 package.json 引用了 npm 上还不存在的 frontend 版本 | 顺序搞反了，**先回到 src/ 跑 publish**，再回主仓 `pnpm install` |
-| 在 `src/` 下跑 pnpm 却打出 `Scope: all 2 workspace projects`，随后 `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY` / `ERR_PNPM_IGNORED_BUILDS`，且主仓 `pnpm-workspace.yaml` 被塞进 `allowBuilds:` 占位行 | `src/` 没有自己的 `pnpm-workspace.yaml`，pnpm 向上找到主仓 workspace root，把 `prepublishOnly` 里的 `pnpm install` 当成**主仓**安装在跑（还会因 pnpm 大版本与 `node_modules/.modules.yaml` 记录的不一致要求 purge） | `src/` 里的 pnpm 命令一律加 `--ignore-workspace`；publish 拆成三步：`pnpm install --frozen-lockfile --ignore-workspace` → `./node_modules/.bin/vite build` → `pnpm publish --no-git-checks --ignore-scripts --ignore-workspace`（等价于 hook，只是显式绕开 workspace）；事后 `git checkout -- pnpm-workspace.yaml` 还原主仓被误改的配置 |
+| `npm ERR! 404` 在 `pnpm install` 时（主仓） | 主仓 package.json 引用了 npm 上还不存在的 frontend 版本 | 顺序搞反了，**先回到 src/ 推 tag 发布**，再回主仓 `pnpm install` |
+| 在 `src/` 下跑 pnpm 却打出 `Scope: all 2 workspace projects`，随后 `ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY` / `ERR_PNPM_IGNORED_BUILDS`，且主仓 `pnpm-workspace.yaml` 被塞进 `allowBuilds:` 占位行 | `src/` 没有自己的 `pnpm-workspace.yaml`，pnpm 向上找到主仓 workspace root，把 `prepublishOnly` 里的 `pnpm install` 当成**主仓**安装在跑（还会因 pnpm 大版本与 `node_modules/.modules.yaml` 记录的不一致要求 purge） | `src/` 里的 pnpm 命令一律加 `--ignore-workspace`；事后 `git checkout -- pnpm-workspace.yaml` 还原主仓被误改的配置 |
 | 本机 `pnpm --version` 与 `node_modules/.modules.yaml` 里 `packageManager` 大版本不一致（如 10.x vs 11.x） | corepack shim 跟随 Node 版本切换，pnpm 10 / 11 store 目录不同（`store/v3` vs `store/v11`），互相看到对方装的 node_modules 就要求 purge | 用与 `.modules.yaml` 一致的版本：`corepack pnpm@<ver> ...`（缓存在 `~/.cache/node/corepack/v1/pnpm/`）；只需改 lockfile 时用 `pnpm install --lockfile-only` 不碰 node_modules |
 
 ---
@@ -201,12 +163,10 @@ echo "npm registry 最新:      $REMOTE_VER"
 
 人工跑「前端 publish → 主仓 bump → CI 构建」三步现在主要痛点：
 
-- 每次 publish 都得本地跑命令，依赖本地 ~/.npmrc 配的 token
 - 容易忘了 bump 主仓 / 没跑 `pnpm install` / 顺序搞反
 
 可优化方向：
 
-- 在 `OpenSpeech-Frontend` 私仓加 `.github/workflows/publish.yml`：监听 `main` push 或 tag push 时自动 `pnpm publish`，token 走 GitHub Secrets
 - 在主仓 `release.yml` 第一步加 version 一致性预检（§六的检查脚本），不一致直接 fail-fast 不进入打包阶段
 - 写一个 `scripts/bump-with-frontend.sh` 把「bump frontend → 等 npm 出现 → bump root 依赖 → install → 后端 bump」串成一条命令
 
