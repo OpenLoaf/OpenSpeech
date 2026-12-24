@@ -17,7 +17,7 @@
 | created_at | Unix 时间戳（毫秒） |
 | target_app | 文字**实际落点**应用的可识别名称（如 "VSCode"、"Chrome"）。成功注入路径取**松手瞬间**的前台 app（用户在 A 起录、切到 B 落字时记 B）；cancelled / 失败 / debug 等无注入路径回退到录音起点 app；若无法获取则为空 |
 | audio_path | 录音文件的**相对路径**（相对 `app_data_dir`），新版形如 `recordings/<yyyy-MM-dd>/<id>.ogg`，迁移前老记录可能仍是 `recordings/<id>.{ogg,wav}`。未保存音频的记录（如 `cancelled`、或"关闭音频保存"设置开启时）该字段为 NULL |
-| asr_source | 实际走的 ASR 通道：`saas-realtime` / `saas-rest` / `byo`。schema v3 之前的老记录为 NULL |
+| asr_source | 实际走的 ASR 通道：`saas-realtime`（实时转换，或整句听写采用了边说边传的结果）/ `saas-rest`（文件转写）/ `byo` / `local`。schema v3 之前的老记录为 NULL |
 | ai_model | AI 优化使用的模型预格式化展示串（如 "OpenLoaf SaaS" / "{provider name} · {model}"）。未启用 / 未尝试 = NULL |
 | refined_text | AI 优化后的书面化文本；仅 UTTERANCE + `aiRefine.enabled` 时产生。**判断"是否做过 AI 优化"必须看 `segment_mode` + `aiRefine.enabled` 配合**，不能仅凭 `refined_text != null` 反推（refine 失败时也会是 null，会误判） |
 | segment_mode | 该次记录使用的分段模式：`REALTIME` / `UTTERANCE`。schema v4 之前的老记录为 NULL |

@@ -83,6 +83,18 @@
 
 ---
 
+## 整句听写的边说边传（UTTERANCE + SaaS，`OL-TL-RT-007`）
+
+2026-12 日志实测：松手后总耗时中位 2.7s / p90 8.2s，其中文件转写（OL-TL-010）占 1.5s / 5.8s，是主要瓶颈，所以把上传和识别挪到录音期间。规则见 `stt/mod.rs` 文件头「整句会话」，这里记取舍：
+
+- **它是提速手段，不是数据来源**：录音文件才是底线。握手失败、断线、余额不足都不提示、不动登录态、不中止录音，由随后的文件转写给出结果或真正的错误。给这条路径加任何前端提示都是错的。
+- **只认干净收尾**：服务端 `closed{client_finish}` 在上游定稿、扣费之后才发，等到它且没有悬空 partial 才采用；否则最多等 2.5s 就回退，不拿半截文字充数。回退时流已扣的积分并入本次 `credits_asr`。
+- **Finish 由 audio 层在麦克风停下时直接发**，不等落盘、不等前端：主窗节流时那一跳就可能是 1s 以上。
+- **认领必须带 session_id**：历史重试也走 `transcribe_recording_file`，不带 id 就不会误取正在进行的会话。
+- **迟到的会话不装 slot**：握手完成时采集已换人 / 已结束就丢弃，否则会顶掉下一次听写的会话。检查用 `try_lock`，因为收尾路径是「持采集锁拿 slot」，反向阻塞会互锁。
+- **计费**：10 秒起步，误触和 Esc 取消也会扣起步价（约 0.67 积分）。
+- 评测：`examples/test_realtime_rt007.rs`（按真实语速推流，量松手到收尾的耗时）对比 `asr_ab_runner`。
+
 ## 会议「暂停」= 真停麦克风
 
 会议录制的 pause **必须停掉 cpal 采集流**（前端 `stores/meetings.ts::pause()` 调 `stopAudioLevel()`、`resume()` 调 `startAudioLevel()`），不能只设 Rust `meeting_pause` 的 paused flag。只设 flag → cpal stream 一直跑 → **macOS 状态栏橙色录音指示灯常亮** → 用户以为「点了暂停还在录」（用户实报 bug）。
@@ -126,7 +138,9 @@
 - **推理放子进程，按需启动**：同一个二进制带 `--local-asr-host` 启动（`main.rs` 在 Tauri 之前分流），stdin 二进制帧 / stdout JSON 行通信。不放进程内的原因是实测：macOS 上 onnxruntime 释放的内存留在 malloc 池不还系统，反复加载卸载后稳定占 200~290MB，「闲置卸载」省不下；子进程退出则全额归还，还顺带隔离 onnxruntime 崩溃。闲置 5 分钟无会话 kill；主进程死了子进程 stdin EOF 自退。
 - **加载期间不能丢音频**：冷启动约 1.5s。会话必须先进 stt slot 再加载（`LocalRealtimeBackend` 在 worker 线程里 `HostSession::open`），否则 `try_send_audio_pcm16` 把这 1.5s 的帧当「无会话」丢掉；host 的 writer 线程配无界队列，子进程 stdin 管道满了也不反压录音链路。
 - **一次一路流**：实时听写与历史重试共用一个子进程，`SessionGate` 串行化；reaper 只在 gate 空闲时回收。
-- **尾部静音 1.0s**：0.5s 不够，X-ASR（160ms chunk 带 look-ahead）句尾会丢最后一个字。
+- **尾部静音按模型配**（catalog `tail_padding_ms`）：要长过一个 chunk，否则句尾丢字。160ms 模型 0.5s 不够、1.0s 稳定；1920ms 模型用 2.5s。
+- **热词一个坏词毁全表**：sherpa 里只要有一个词编码落到 `<unk>`（X-ASR 词表没有数字，`context7` 必中），就打一行 `No hotwords will be used` 放弃整张表，用户看到的是词典全部失效。所以 `engine/hotwords.rs` 先按词表逐个过滤。每会话重新传词表，不进加载参数，词典改动立即生效。
+- **1920ms 比 160ms 准、松手也不更慢**：30 条用户手改过的录音里 34 处关键词，160ms 命中 10、加热词 18、1920ms 加热词 21；松手后 p50 约 60ms（2026-12，测产品子进程）。代价是实时文字约 2 秒才刷一次，所以保留 160ms 给实时转换。
 - **整句模式也走流式**：本地推理无网络成本，`worker.onStarted` 对 local 无视 segmentMode 开实时会话（`session.localStream` 开录冻结），松键只剩尾句要算；是否逐段注入仍只看 REALTIME。
 - **finalize 提前返回**：`stt/mod.rs` 的 `stream_ended` 在 worker 因 EndOfStream/Closed/Error 退出时置位，`stt_finalize` 见到即返回，不再死等 800ms 尾包窗口（云端也受益）。本地收尾上限放宽到 30s（低配机解码落后于实时时，3s 截断会丢尾句）。
 - **离线 + SaaS 整理 + 未登录**：`pushConfig` 直接把 refineEnabled 置 false——否则整理 401 会弹登录框打断刻意离线的用户。

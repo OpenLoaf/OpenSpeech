@@ -194,13 +194,14 @@ pub fn transcribe_file<R: Runtime>(
     app: &AppHandle<R>,
     model_id: &str,
     path: &std::path::Path,
+    vocabulary: std::collections::BTreeMap<String, u8>,
 ) -> Result<String, LocalAsrError> {
     use host::StreamSession;
     use host::protocol::Event;
 
     let samples = audio_file::load_mono_16k(path)?;
     let started = std::time::Instant::now();
-    let mut session = host::HostSession::open(app, model_id)?;
+    let mut session = host::HostSession::open(app, model_id, vocabulary)?;
     // 100ms 一帧，贴近实时路径的解码节奏。
     for chunk in samples.chunks(engine::SAMPLE_RATE as usize / 10) {
         session.send_audio(chunk.to_vec());

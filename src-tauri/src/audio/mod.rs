@@ -334,6 +334,14 @@ pub(crate) fn open_dictation_capture<R: Runtime>(
     Ok(())
 }
 
+/// 听写采集此刻是否仍属于该会话。用 try_lock：调用方持有 stt 的 slot 锁，而收尾路径持
+/// 采集锁再去拿 slot，阻塞等会互锁；拿不到说明采集正在开 / 关，按「不属于」处理。
+pub(crate) fn owns_dictation_capture(session_id: &str) -> bool {
+    dictation_capture()
+        .try_lock()
+        .is_ok_and(|cap| cap.as_deref() == Some(session_id))
+}
+
 /// 结束听写采集并落盘。会话不持有采集（已被释放 / 从未打开成功）时返回 None。
 /// 先 stop() 再取样本：stop 会 join 采集线程，保证最后一批 PCM 已写入 session。
 pub(crate) fn save_dictation_capture<R: Runtime>(
@@ -349,6 +357,7 @@ pub(crate) fn save_dictation_capture<R: Runtime>(
         }
         *cap = None;
         stop();
+        crate::stt::finish_utterance(session_id);
         crate::stt::preroll_disarm();
     }
     Some(recording_stop_impl(app))

@@ -30,6 +30,16 @@
 //    session.finish()，阻塞等最多 FINALIZE_WAIT_MS 拿 Final 事件里的最终文字。
 // 3. `stt_cancel` —— Esc / 误触时调用。让 worker 立即退出，不等 Final。
 //
+// 整句会话（UTTERANCE + SaaS，`OL-TL-RT-007`，2026-12 起）：
+// 整句模式以前录完才上传，松手后要等「上传 + 整段识别」。现在录音期间就把音频推给
+// RT-007，松手只剩尾句。它只是**加速手段**，录音文件才是底线，所以与 REALTIME 不同：
+// - 全程静默：握手失败 / 中途断线 / 余额不足都不弹提示、不动登录态，由随后的文件转写
+//   （OL-TL-010）给出结果或真正的错误。
+// - 麦克风一停，audio 层就直接调 `finish_utterance` 发 Finish，不等落盘与前端往返。
+// - `take_utterance` 只在服务端干净收尾（`client_finish` 且没有悬空 partial）时才采用
+//   结果，否则一律报 Incomplete 让调用方回退，绝不拿半截文字充数。
+// - 用听写 session_id 认领，历史重试不会误取正在进行的会话。
+//
 // 线程模型（关键）：
 // `RealtimeAsrSession` 内部用 `std::sync::mpsc::Receiver`（!Sync），**不可以 Arc 跨线程
 // 共享**——SDK 文档里"send_/recv_ 可在不同线程并发"的说法仅在 mpsc 单消费者
@@ -67,7 +77,7 @@ use std::time::{Duration, Instant};
 
 use openloaf_saas::v4_tools::{
     RealtimeAsrLlmOlTlRt002Lang, RealtimeAsrOlTlRt005ContextMessage, RealtimeAsrOlTlRt005Lang,
-    RealtimeAsrOlTlRt005Params,
+    RealtimeAsrOlTlRt005Params, RealtimeAsrOlTlRt007Params,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -120,6 +130,12 @@ const FINALIZE_WAIT_MS: u64 = 3000;
 /// 3s 截断会丢尾句。有 EndOfStream 提前返回兜着，正常情况远用不到这么久。
 const LOCAL_FINALIZE_WAIT_MS: u64 = 30_000;
 
+/// 整句会话从 Finish 发出到服务端收尾的等待上限，超过就回退文件转写。
+/// 太长会把「流卡住」变成用户多等，太短会白白放弃快出来的结果、再付一次文件转写。
+const UTTERANCE_WAIT: Duration = Duration::from_millis(2500);
+/// 服务端在「收到 Finish 且上游定稿完毕」时给的关闭原因；其它原因都意味着尾句可能没到。
+const CLOSE_CLIENT_FINISH: &str = "client_finish";
+
 /// RT-005 `context` 上游限制：每个角色最多 5 条，每轮 ≤400 字（SaaS 按官方文档收口）。
 const REALTIME_CONTEXT_MAX_TURNS: usize = 5;
 const REALTIME_CONTEXT_MAX_TURN_CHARS: usize = 400;
@@ -140,22 +156,59 @@ enum Control {
     Stop,
 }
 
-struct SessionState {
-    ctrl_tx: mpsc::Sender<Control>,
-    worker: Option<JoinHandle<()>>,
+/// worker 写、finalize / take_utterance 读的识别进度。
+#[derive(Clone, Default)]
+struct Progress {
     /// sentence_id → 该句最终文字。BTreeMap 保证按 sentenceId 顺序拼接，
     /// 即便 Final 事件乱序到达也不会影响最终拼接顺序。
     final_segments: Arc<Mutex<BTreeMap<i64, String>>>,
     /// 已收到的 Final 段总数；finalize 用它判断"段是否还在增长"做尾部等待。
     final_count: Arc<AtomicI64>,
-    stop_signal: Arc<AtomicBool>,
+    /// 最新一句只有 partial、还没等到 Final。
+    tail_open: Arc<AtomicBool>,
     /// 服务端 Closed 帧给的本次会话累计 credits（SaaS 路径才有；BYOK / 未到 Closed = None）。
     /// worker 收到 Closed 时写入；finalize 在 worker join 之后读出来一并返回。
     total_credits: Arc<Mutex<Option<f64>>>,
     /// worker 因服务端/引擎收尾（EndOfStream / Closed / Error）退出：此时所有 Final 已入
     /// final_segments，finalize 可立即返回，不必等尾包窗口。
     stream_ended: Arc<AtomicBool>,
+    /// 服务端 Closed 帧的 reason。
+    close_reason: Arc<Mutex<Option<String>>>,
+}
+
+impl Progress {
+    fn text(&self) -> String {
+        self.final_segments
+            .lock()
+            .map(|g| merge_segments(&g))
+            .unwrap_or_default()
+    }
+
+    /// 没等到 Closed（超时 / 断线 / BYOK）时为 0。
+    fn credits(&self) -> f64 {
+        self.total_credits
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .unwrap_or(0.0)
+    }
+}
+
+/// 整句会话的附加状态。
+struct Utterance {
+    session_id: String,
+    /// 麦克风停止、Finish 已发出的时刻。
+    finish_at: Option<Instant>,
+}
+
+struct SessionState {
+    ctrl_tx: mpsc::Sender<Control>,
+    worker: Option<JoinHandle<()>>,
+    stop_signal: Arc<AtomicBool>,
+    progress: Progress,
     finalize_wait_ms: u64,
+    /// Some = 整句会话，只能由 take_utterance 认领。
+    utterance: Option<Utterance>,
 }
 
 fn slot() -> &'static Mutex<Option<SessionState>> {
@@ -164,13 +217,15 @@ fn slot() -> &'static Mutex<Option<SessionState>> {
 }
 
 /// 预录缓冲上限：16kHz mono pcm16 约 30s。正常只需兜住 stt_start 迟到的几秒；
-/// 整句 SaaS 模式根本不开实时会话，缓冲会一路涨到上限，超出的直接丢。
+/// 会话一直没建起来（断网等）时缓冲会涨到上限，超出的直接丢。
 const PREROLL_MAX_BYTES: usize = 16_000 * 2 * 30;
 
 #[derive(Default)]
 struct Preroll {
     chunks: VecDeque<Vec<u8>>,
     bytes: usize,
+    /// 已经丢过帧：补发出去的音频中间有缺口。
+    overflowed: bool,
 }
 
 /// 听写采集已开、实时会话还没进 slot 期间的 PCM 暂存。
@@ -203,12 +258,21 @@ fn preroll_push(bytes: Vec<u8>) {
     let Ok(mut p) = preroll().lock() else {
         return;
     };
-    if let Some(p) = p.as_mut()
-        && p.bytes + bytes.len() <= PREROLL_MAX_BYTES
-    {
-        p.bytes += bytes.len();
-        p.chunks.push_back(bytes);
+    let Some(p) = p.as_mut() else {
+        return;
+    };
+    if p.bytes + bytes.len() > PREROLL_MAX_BYTES {
+        p.overflowed = true;
+        return;
     }
+    p.bytes += bytes.len();
+    p.chunks.push_back(bytes);
+}
+
+fn preroll_overflowed() -> bool {
+    preroll()
+        .lock()
+        .is_ok_and(|p| p.as_ref().is_some_and(|p| p.overflowed))
 }
 
 /// 把预录缓冲按顺序补发给会话。缓冲保持启用（只清空）：之后若 slot try_lock 失败，
@@ -302,9 +366,12 @@ pub async fn stt_start<R: Runtime>(
     provider: Option<ProviderRef>,
     vocabulary: Option<BTreeMap<String, u8>>,
     context: Option<Vec<String>>,
+    // 有值 = 为这个听写会话开整句会话（见文件头），失败静默、由调用方回退文件转写。
+    utterance_session_id: Option<String>,
 ) -> Result<(), String> {
+    let quiet = utterance_session_id.is_some();
     log::info!(
-        "[stt] stt_start request lang={:?} mode={:?} provider_mode={:?} vocabulary_words={:?} context_turns={:?}",
+        "[stt] stt_start request utterance={quiet} lang={:?} mode={:?} provider_mode={:?} vocabulary_words={:?} context_turns={:?}",
         lang,
         mode,
         provider.as_ref().map(|p| format!("{:?}", p.mode)),
@@ -327,6 +394,8 @@ pub async fn stt_start<R: Runtime>(
     let provider_ref = provider.unwrap_or_else(saas_default);
     let backend = match dispatch(&provider_ref, DictationModality::Realtime) {
         Ok(b) => b,
+        // 整句会话只服务 SaaS；自定义供应商没配齐的提示由文件转写那一路给。
+        Err(e) if quiet => return Err(e.code().to_string()),
         Err(e) if e.should_fallback_to_saas() => {
             log::warn!(
                 "[stt] backend dispatch fallback to SaaS: {e} (custom provider not configured)"
@@ -347,7 +416,14 @@ pub async fn stt_start<R: Runtime>(
     };
     let resolved_kind = provider_kind_str(&backend);
     log::info!("[stt] dispatch → provider_kind={resolved_kind} mode={mode:?}");
-    let _ = app.emit(EVENT_PROVIDER_RESOLVED, resolved_kind);
+    if quiet {
+        if !matches!(&backend, DictationBackend::SaasRealtime) {
+            return Err(ERR_BYOK_NOT_IMPLEMENTED.to_string());
+        }
+    } else {
+        // 整句会话最终走流还是走文件要到收尾才知道，由转写结果里的 provider_kind 说明。
+        let _ = app.emit(EVENT_PROVIDER_RESOLVED, resolved_kind);
+    }
 
     // SaaS realtime 走 OpenLoaf JWT 续期路径；BYOK realtime 自带凭证，没有 401 概念。
     let needs_saas_token = matches!(&backend, DictationBackend::SaasRealtime);
@@ -374,7 +450,9 @@ pub async fn stt_start<R: Runtime>(
             RefreshOutcome::Refreshed => {}
             RefreshOutcome::AuthLost => {
                 log::warn!("[stt] stt_start aborted: refresh rejected by server (auth-lost)");
-                handle_session_expired(&app, &ol);
+                if !quiet {
+                    handle_session_expired(&app, &ol);
+                }
                 return Err(ERR_NOT_AUTHENTICATED.to_string());
             }
             RefreshOutcome::Network => {
@@ -385,7 +463,15 @@ pub async fn stt_start<R: Runtime>(
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        stt_start_impl(app, lang, mode, backend, vocabulary, context)
+        stt_start_impl(
+            app,
+            lang,
+            mode,
+            backend,
+            vocabulary,
+            context,
+            utterance_session_id,
+        )
     })
     .await
     .map_err(|e| format!("stt_start join: {e}"))?
@@ -447,6 +533,25 @@ fn rt005_language_hints(
     Some(vec![hint])
 }
 
+/// 整句会话（RT-007）的连接参数。`disfluency_removal_enabled` 不开：口水词交给后面的
+/// AI 整理，关掉整理的用户要的就是原话。
+fn rt007_params(
+    lang: RealtimeAsrLlmOlTlRt002Lang,
+    vocabulary: Option<BTreeMap<String, u8>>,
+    context: Option<Vec<String>>,
+) -> RealtimeAsrOlTlRt007Params {
+    let hint = match aliyun_lang_code(lang) {
+        "auto" => None,
+        code => Some(vec![code.to_string()]),
+    };
+    RealtimeAsrOlTlRt007Params {
+        language_hints: hint,
+        vocabulary: crate::asr::vocabulary::sanitize(vocabulary),
+        context: build_rt005_context(context),
+        ..Default::default()
+    }
+}
+
 fn stt_start_impl<R: Runtime>(
     app: AppHandle<R>,
     lang: Option<String>,
@@ -454,7 +559,9 @@ fn stt_start_impl<R: Runtime>(
     backend: DictationBackend,
     vocabulary: Option<BTreeMap<String, u8>>,
     context: Option<Vec<String>>,
+    utterance_session_id: Option<String>,
 ) -> Result<(), String> {
+    let quiet = utterance_session_id.is_some();
     // 兜底校验"stream 是否在跑"。新版 audio_level_start 已同步等到 stream_info
     // 写入才返回，理论上这里第一次读就有值；保留短自旋是为了覆盖：
     //   - 老版本前端绕过 await 直接调 stt_start
@@ -488,51 +595,51 @@ fn stt_start_impl<R: Runtime>(
                 log::warn!(
                     "[stt] stt_start aborted: authenticated_client() = None (not logged in)"
                 );
-                handle_session_expired(&app, &ol);
+                if !quiet {
+                    handle_session_expired(&app, &ol);
+                }
                 ERR_NOT_AUTHENTICATED.to_string()
             })?;
 
-            // RT-005 上游恒按 VAD 切句，没有 RT-002 那种关 VAD 的开关；manual 请求只记日志，
-            // 多段 Final 由 worker 按 sentence_id 累积，行为与 auto 一致。
+            // RT-005 / RT-007 上游恒按 VAD 切句，没有 RT-002 那种关 VAD 的开关；manual 请求
+            // 只记日志，多段 Final 由 worker 按 sentence_id 累积，行为与 auto 一致。
             if !use_server_vad {
-                log::info!("[stt] manual mode requested; OL-TL-RT-005 always segments by VAD");
+                log::info!("[stt] manual mode requested; SaaS realtime always segments by VAD");
             }
-            let vocabulary = crate::asr::vocabulary::sanitize(vocabulary);
-            let context = build_rt005_context(context);
-            let params = RealtimeAsrOlTlRt005Params {
-                language_hints: rt005_language_hints(language),
-                vocabulary,
-                context,
-                ..Default::default()
+            let tools = client.tools_v4();
+            let connect_started = Instant::now();
+            let (variant, connected) = if quiet {
+                let params = rt007_params(language, vocabulary, context);
+                ("OL-TL-RT-007", tools.realtime_asr_ol_tl_rt_007(&params))
+            } else {
+                let params = RealtimeAsrOlTlRt005Params {
+                    language_hints: rt005_language_hints(language),
+                    vocabulary: crate::asr::vocabulary::sanitize(vocabulary),
+                    context: build_rt005_context(context),
+                    ..Default::default()
+                };
+                ("OL-TL-RT-005", tools.realtime_asr_ol_tl_rt_005(&params))
             };
-
-            log::debug!(
-                "[stt] saas realtime params variant=OL-TL-RT-005 lang={language:?} vocabulary_words={} context_turns={}",
-                params.vocabulary.as_ref().map_or(0, BTreeMap::len),
-                params.context.as_ref().map_or(0, Vec::len)
-            );
-            let sess = client
-                .tools_v4()
-                .realtime_asr_ol_tl_rt_005(&params)
-                .map_err(|e| {
-                    let raw = e.to_string();
-                    // realtime 不走 call_authed，401 由 WebSocket 握手返回，需要这里兜
-                    // 一次清场 + 广播，等价于 REST 的自动 refresh-fail 路径。
-                    if is_unauthorized(&raw) {
-                        log::warn!(
-                            "[stt] realtime connect 401, treating as session expired: {raw}"
-                        );
-                        handle_session_expired(&app, &ol);
-                        ERR_UNAUTHORIZED.to_string()
-                    } else {
-                        log::error!("[stt] realtime connect failed: {raw}");
-                        format!("realtime connect: {e}")
-                    }
-                })?;
+            let sess = connected.map_err(|e| {
+                let raw = e.to_string();
+                if quiet {
+                    log::warn!("[stt] utterance stream connect failed: {raw}");
+                    return format!("realtime connect: {e}");
+                }
+                // realtime 不走 call_authed，401 由 WebSocket 握手返回，需要这里兜
+                // 一次清场 + 广播，等价于 REST 的自动 refresh-fail 路径。
+                if is_unauthorized(&raw) {
+                    log::warn!("[stt] realtime connect 401, treating as session expired: {raw}");
+                    handle_session_expired(&app, &ol);
+                    ERR_UNAUTHORIZED.to_string()
+                } else {
+                    log::error!("[stt] realtime connect failed: {raw}");
+                    format!("realtime connect: {e}")
+                }
+            })?;
             log::info!(
-                "[stt] session started (variant=OL-TL-RT-005 lang={:?} server_vad={})",
-                language,
-                use_server_vad
+                "[stt] session started (variant={variant} lang={language:?} server_vad={use_server_vad} connect_ms={})",
+                connect_started.elapsed().as_millis()
             );
             Box::new(SaasRealtimeBackend::new(sess))
         }
@@ -602,7 +709,8 @@ fn stt_start_impl<R: Runtime>(
             Box::new(AliyunRealtimeBackend::new(sess))
         }
         DictationBackend::LocalRealtime { model_id } => {
-            warn_bias_ignored(&vocabulary, &context, "local");
+            // 本地引擎吃热词；对话上下文没有对应输入，不传。
+            let vocabulary = crate::asr::vocabulary::sanitize(vocabulary).unwrap_or_default();
             // 未安装同步快速失败；拉起推理子进程 + 加载（命中常驻即时，冷启动约 1.5s）放进会话 worker，
             // 会话先进 slot 收音频，见 asr/backends/local.rs 顶部说明。
             crate::local_asr::engine::check_installed(&app, &model_id).map_err(|e| {
@@ -612,7 +720,7 @@ fn stt_start_impl<R: Runtime>(
             log::info!("[stt] session started (vendor=local model={model_id} lang={language:?})");
             let load_app = app.clone();
             Box::new(LocalRealtimeBackend::new(Box::new(move || {
-                crate::local_asr::host::HostSession::open(&load_app, &model_id)
+                crate::local_asr::host::HostSession::open(&load_app, &model_id, vocabulary)
                     .map(|s| Box::new(s) as Box<dyn crate::local_asr::host::StreamSession>)
             }))?)
         }
@@ -625,16 +733,10 @@ fn stt_start_impl<R: Runtime>(
 
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Control>();
     let stop_signal = Arc::new(AtomicBool::new(false));
-    let final_segments: Arc<Mutex<BTreeMap<i64, String>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let final_count = Arc::new(AtomicI64::new(0));
-    let total_credits: Arc<Mutex<Option<f64>>> = Arc::new(Mutex::new(None));
-    let stream_ended = Arc::new(AtomicBool::new(false));
+    let progress = Progress::default();
 
     let stop_worker = stop_signal.clone();
-    let ended_worker = stream_ended.clone();
-    let final_worker = final_segments.clone();
-    let count_worker = final_count.clone();
-    let credits_worker = total_credits.clone();
+    let progress_worker = progress.clone();
     let app_worker = app.clone();
 
     let worker = thread::Builder::new()
@@ -645,27 +747,33 @@ fn stt_start_impl<R: Runtime>(
                 backend_box,
                 ctrl_rx,
                 stop_worker,
-                final_worker,
-                count_worker,
-                credits_worker,
-                ended_worker,
+                progress_worker,
+                quiet,
             )
         })
         .map_err(|e| format!("spawn stt worker: {e}"))?;
 
     let mut guard = slot().lock().map_err(|e| e.to_string())?;
+    // 整句会话连上时录音可能已经结束、甚至换了下一次：此时预录音频已清空，装进去既没有
+    // 完整音频，还会顶掉别人的会话。早退即 drop ctrl_tx，worker 自行收尾。
+    if let Some(id) = &utterance_session_id
+        && (!crate::audio::owns_dictation_capture(id) || preroll_overflowed())
+    {
+        return Err("utterance stream came up too late".to_string());
+    }
     // 持 slot 锁补发：此间音频回调 try_lock 失败只会往缓冲尾部追加，顺序不乱。
     // 不等下一帧再补，是为了短按松手时 finalize 抢在下一帧前也不漏开头。
     preroll_flush(&ctrl_tx);
     *guard = Some(SessionState {
         ctrl_tx,
         worker: Some(worker),
-        final_segments,
-        final_count,
         stop_signal,
-        total_credits,
-        stream_ended,
+        progress,
         finalize_wait_ms,
+        utterance: utterance_session_id.map(|session_id| Utterance {
+            session_id,
+            finish_at: None,
+        }),
     });
     Ok(())
 }
@@ -697,17 +805,15 @@ fn engine_for_tencent(lang: RealtimeAsrLlmOlTlRt002Lang) -> &'static str {
     }
 }
 
-// 参数都是 SessionState 里与 worker 共享的句柄，逐个传比再包一层结构更直观。
-#[allow(clippy::too_many_arguments)]
+/// `quiet`：整句会话。识别文字照常推给界面，但失败 / 关闭不通知前端——前端会据此中止
+/// 录音，而整句会话断了只需要回退文件转写。
 fn run_worker<R: Runtime>(
     app: AppHandle<R>,
     mut sess: Box<dyn RealtimeAsrBackend>,
     ctrl_rx: mpsc::Receiver<Control>,
     stop: Arc<AtomicBool>,
-    final_segments: Arc<Mutex<BTreeMap<i64, String>>>,
-    final_count: Arc<AtomicI64>,
-    total_credits: Arc<Mutex<Option<f64>>>,
-    stream_ended: Arc<AtomicBool>,
+    progress: Progress,
+    quiet: bool,
 ) {
     // 退出原因：用于决定是否要给前端发 worker_dead 信号。
     // - Stop:        Control::Stop / stop_signal / 通道断开 —— 是上层主动收尾，
@@ -724,6 +830,7 @@ fn run_worker<R: Runtime>(
     }
 
     let mut consecutive_decode_errs: u32 = 0;
+    let mut finished = false;
     let exit_reason: ExitReason = 'outer: loop {
         if stop.load(Ordering::Relaxed) {
             break 'outer ExitReason::Stop;
@@ -732,12 +839,20 @@ fn run_worker<R: Runtime>(
         // 1) 排空控制通道（非阻塞）：音频帧直接转发、finish/stop 改 session 状态 / 退出。
         let ctrl_exit = loop {
             match ctrl_rx.try_recv() {
+                // 麦克风可能还被会议 / 试音占着，Finish 之后的帧不属于这段话。
+                Ok(Control::Audio(_)) if finished => {}
                 Ok(Control::Audio(bytes)) => {
                     if let Err(e) = sess.send_audio(bytes) {
                         log::debug!("[stt] send_audio: {e}");
+                        // SDK 断线后收事件只会一直返回空，发送失败才是可靠信号。整句会话
+                        // 有文件转写兜底，早点认定断线，松手时就不用白等到超时。
+                        if quiet {
+                            break Some(ExitReason::WorkerDead("send failed"));
+                        }
                     }
                 }
                 Ok(Control::Finish) => {
+                    finished = true;
                     if let Err(e) = sess.finish() {
                         log::warn!("[stt] finish: {e}");
                     }
@@ -770,7 +885,7 @@ fn run_worker<R: Runtime>(
             }
             other => {
                 consecutive_decode_errs = 0;
-                if handle_event(&app, other, &final_segments, &final_count, &total_credits) {
+                if handle_event(&app, other, &progress, quiet) {
                     break 'outer ExitReason::ServerEnd;
                 }
             }
@@ -780,10 +895,12 @@ fn run_worker<R: Runtime>(
     // sess 随局部变量 drop → RealtimeAsrSession::drop 发 Close 帧 + 关 socket。
     log::info!("[stt] worker loop ended");
     if matches!(exit_reason, ExitReason::ServerEnd) {
-        stream_ended.store(true, Ordering::Relaxed);
+        progress.stream_ended.store(true, Ordering::Release);
     }
 
-    if let ExitReason::WorkerDead(reason) = exit_reason {
+    if let ExitReason::WorkerDead(reason) = exit_reason
+        && !quiet
+    {
         // 前端 asr-closed 的 reason="worker_dead" 分支会立刻 stopMic + 切 error。
         // detail 字段透传给可观察性，前端不依赖它做路由。
         let _ = app.emit(
@@ -808,26 +925,30 @@ fn merge_segments(map: &BTreeMap<i64, String>) -> String {
 fn handle_event<R: Runtime>(
     app: &AppHandle<R>,
     ev: RealtimeBackendEvent,
-    final_segments: &Arc<Mutex<BTreeMap<i64, String>>>,
-    final_count: &Arc<AtomicI64>,
-    total_credits: &Arc<Mutex<Option<f64>>>,
+    progress: &Progress,
+    quiet: bool,
 ) -> bool {
     match ev {
         RealtimeBackendEvent::Ready { session_id } => {
             log::info!(
                 "[stt] realtime Ready (WS handshake complete, server ready to ingest audio) session_id={session_id:?}"
             );
-            let _ = app.emit(
-                EVENT_READY,
-                json!({ "sessionId": session_id.unwrap_or_default() }),
-            );
+            if !quiet {
+                let _ = app.emit(
+                    EVENT_READY,
+                    json!({ "sessionId": session_id.unwrap_or_default() }),
+                );
+            }
         }
         RealtimeBackendEvent::Partial { sentence_id, text } => {
             // partial 只反映「当前 sentence_id 这一句」从开口到现在的累积，前面已 Final
             // 的句子不会再回放。给 UI 一个连贯的 liveTranscript：把所有 Final 段（按
             // sentenceId 顺序）+ 当前 partial 拼起来；当前 partial 必须排除已经 Final
             // 的同 sentence_id（极少数乱序场景下保护不回退）。
-            let combined = if let Ok(g) = final_segments.lock() {
+            let combined = if let Ok(g) = progress.final_segments.lock() {
+                if !text.is_empty() && !g.contains_key(&sentence_id) {
+                    progress.tail_open.store(true, Ordering::Relaxed);
+                }
                 let mut s = String::new();
                 for (&sid, v) in g.iter() {
                     if sid == sentence_id {
@@ -850,11 +971,12 @@ fn handle_event<R: Runtime>(
         RealtimeBackendEvent::Final { sentence_id, text } => {
             // 累积，不覆盖：按 sentenceId 索引存，避免同 id 的重复 Final 把内容写两次，
             // 同时保证乱序到达也能按 id 顺序拼接。
-            let combined = if let Ok(mut g) = final_segments.lock() {
+            progress.tail_open.store(false, Ordering::Relaxed);
+            let combined = if let Ok(mut g) = progress.final_segments.lock() {
                 let inserted = !g.contains_key(&sentence_id);
                 g.insert(sentence_id, text);
                 if inserted {
-                    final_count.fetch_add(1, Ordering::Relaxed);
+                    progress.final_count.fetch_add(1, Ordering::Relaxed);
                 }
                 merge_segments(&g)
             } else {
@@ -883,20 +1005,27 @@ fn handle_event<R: Runtime>(
             log::warn!(
                 "[stt] server closed session: reason={reason:?} total_credits={credits_in:?}"
             );
-            if let Some(c) = credits_in {
-                if let Ok(mut g) = total_credits.lock() {
-                    *g = Some(c);
-                }
+            if let Some(c) = credits_in
+                && let Ok(mut g) = progress.total_credits.lock()
+            {
+                *g = Some(c);
             }
-            let _ = app.emit(
-                EVENT_CLOSED,
-                json!({ "reason": reason, "totalCredits": credits_in }),
-            );
+            if !quiet {
+                let _ = app.emit(
+                    EVENT_CLOSED,
+                    json!({ "reason": reason, "totalCredits": credits_in }),
+                );
+            }
+            if let Ok(mut g) = progress.close_reason.lock() {
+                *g = Some(reason);
+            }
             return true;
         }
         RealtimeBackendEvent::Error { code, message } => {
             log::error!("[stt] server error: code={code} message={message}");
-            let _ = app.emit(EVENT_ERROR, ErrorPayload { code, message });
+            if !quiet {
+                let _ = app.emit(EVENT_ERROR, ErrorPayload { code, message });
+            }
             return true;
         }
         // Idle / DecodeRecoverable / NetworkExit 已经在 run_worker 主循环里被截
@@ -957,10 +1086,10 @@ fn stt_finalize_impl() -> Result<SttFinalizeResult, String> {
     const MIN_TAIL_WAIT_MS: u128 = 800;
     const LAST_FINAL_QUIET_MS: u128 = 500;
     let start = Instant::now();
-    let mut last_seg_count = state.final_count.load(Ordering::Relaxed);
+    let mut last_seg_count = state.progress.final_count.load(Ordering::Relaxed);
     let mut last_change_ms: u128 = 0;
     let combined = loop {
-        let count = state.final_count.load(Ordering::Relaxed);
+        let count = state.progress.final_count.load(Ordering::Relaxed);
         let elapsed_ms = start.elapsed().as_millis();
         if count != last_seg_count {
             last_seg_count = count;
@@ -969,21 +1098,11 @@ fn stt_finalize_impl() -> Result<SttFinalizeResult, String> {
         let stable_for = elapsed_ms.saturating_sub(last_change_ms);
         let waited_enough = elapsed_ms >= MIN_TAIL_WAIT_MS;
         // 流已收尾（本地引擎 EndOfStream / 云端 Closed）：Final 已全部落表，直接返回。
-        if state.stream_ended.load(Ordering::Relaxed) {
-            let snapshot = state
-                .final_segments
-                .lock()
-                .map(|g| merge_segments(&g))
-                .unwrap_or_default();
-            break snapshot;
+        if state.progress.stream_ended.load(Ordering::Acquire) {
+            break state.progress.text();
         }
         if waited_enough && last_seg_count > 0 && stable_for >= LAST_FINAL_QUIET_MS {
-            let snapshot = state
-                .final_segments
-                .lock()
-                .map(|g| merge_segments(&g))
-                .unwrap_or_default();
-            break snapshot;
+            break state.progress.text();
         }
         if elapsed_ms > state.finalize_wait_ms as u128 {
             log::warn!(
@@ -991,12 +1110,7 @@ fn stt_finalize_impl() -> Result<SttFinalizeResult, String> {
                 elapsed_ms,
                 last_seg_count
             );
-            let snapshot = state
-                .final_segments
-                .lock()
-                .map(|g| merge_segments(&g))
-                .unwrap_or_default();
-            break snapshot;
+            break state.progress.text();
         }
         thread::sleep(Duration::from_millis(20));
     };
@@ -1009,17 +1123,113 @@ fn stt_finalize_impl() -> Result<SttFinalizeResult, String> {
 
     // worker join 后 total_credits 不会再被写，安全读取。SaaS 路径会在 Closed
     // 帧里写入；BYOK / 没等到 Closed（超时分支）保持 None，对外返回 0。
-    let credits_consumed = state
-        .total_credits
-        .lock()
-        .ok()
-        .and_then(|g| *g)
-        .unwrap_or(0.0);
-
     Ok(SttFinalizeResult {
         text: combined,
-        credits_consumed,
+        credits_consumed: state.progress.credits(),
     })
+}
+
+/// 整句会话的收尾结果。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum UtteranceOutcome {
+    Complete {
+        text: String,
+        credits: f64,
+    },
+    /// 不能采用，调用方走文件转写。credits 是流已经扣掉的部分（已知时）。
+    Incomplete {
+        reason: String,
+        credits: f64,
+    },
+}
+
+/// 麦克风停止后立刻调（audio 层，采集线程已 join）：补发残余帧并发 Finish。
+/// 不等落盘与前端往返，让服务端尽早开始定稿。非本会话 / 没有整句会话时无操作。
+pub(crate) fn finish_utterance(session_id: &str) {
+    let Ok(mut guard) = slot().lock() else {
+        return;
+    };
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    let Some(utterance) = state
+        .utterance
+        .as_mut()
+        .filter(|u| u.session_id == session_id)
+    else {
+        return;
+    };
+    preroll_flush(&state.ctrl_tx);
+    let _ = state.ctrl_tx.send(Control::Finish);
+    utterance.finish_at = Some(Instant::now());
+}
+
+/// 流结果作废、改走文件转写时调：清掉界面上的实时文字。悬浮条有实时文字就不显示
+/// 「识别中」，不清的话回退那几秒看起来像卡死。
+pub(crate) fn clear_live_text<R: Runtime>(app: &AppHandle<R>) {
+    let _ = app.emit(EVENT_PARTIAL, "");
+}
+
+/// 认领本次听写的整句会话并等它收尾。None = 没有（没开 / 没连上 / 不是这次录音的）。
+/// 阻塞最多 UTTERANCE_WAIT，调用方须在后台线程。
+pub(crate) fn take_utterance(session_id: &str) -> Option<UtteranceOutcome> {
+    let state = {
+        let mut guard = slot().lock().ok()?;
+        if guard.as_ref()?.utterance.as_ref()?.session_id != session_id {
+            return None;
+        }
+        guard.take()?
+    };
+    Some(collect_utterance(state))
+}
+
+fn collect_utterance(state: SessionState) -> UtteranceOutcome {
+    let deadline = state
+        .utterance
+        .as_ref()
+        .and_then(|u| u.finish_at)
+        .map(|t| t + UTTERANCE_WAIT);
+    let failure = loop {
+        // 先看线程再看标志：反过来的话，两次读之间正常收尾会被误判成断线。
+        let worker_gone = state.worker.as_ref().is_some_and(JoinHandle::is_finished);
+        if state.progress.stream_ended.load(Ordering::Acquire) {
+            break None;
+        }
+        if worker_gone {
+            break Some("connection lost");
+        }
+        match deadline {
+            Some(d) if Instant::now() < d => thread::sleep(Duration::from_millis(5)),
+            Some(_) => break Some("timeout"),
+            None => break Some("finish never sent"),
+        }
+    };
+    // 不 join：worker 收尾要发 Close 帧、关 socket，没必要让用户等这几十毫秒。
+    state.stop_signal.store(true, Ordering::Relaxed);
+    let _ = state.ctrl_tx.send(Control::Stop);
+    utterance_verdict(&state.progress, failure)
+}
+
+fn utterance_verdict(progress: &Progress, failure: Option<&str>) -> UtteranceOutcome {
+    let credits = progress.credits();
+    let text = progress.text();
+    let close_reason = progress.close_reason.lock().ok().and_then(|g| g.clone());
+    let reason = if let Some(f) = failure {
+        f.to_string()
+    } else if close_reason.as_deref() != Some(CLOSE_CLIENT_FINISH) {
+        format!(
+            "closed by server: {}",
+            close_reason.as_deref().unwrap_or("error")
+        )
+    } else if progress.tail_open.load(Ordering::Relaxed) {
+        "tail sentence never finalized".to_string()
+    } else if text.trim().is_empty() {
+        // 走到这里的录音都过了本地人声检测，空结果多半是流出了问题。
+        "empty transcript".to_string()
+    } else {
+        return UtteranceOutcome::Complete { text, credits };
+    };
+    UtteranceOutcome::Incomplete { reason, credits }
 }
 
 /// 用户 Esc / 误触 / 前端异常时调。立即关 session，不等 Final，不返回文本。
@@ -1208,6 +1418,270 @@ mod tests {
         assert_eq!(killed, Some("decode_errors"));
     }
 
+    fn progress_with(text: &str, close_reason: Option<&str>) -> Progress {
+        let p = Progress::default();
+        if !text.is_empty() {
+            p.final_segments.lock().unwrap().insert(1, text.into());
+        }
+        *p.close_reason.lock().unwrap() = close_reason.map(String::from);
+        *p.total_credits.lock().unwrap() = Some(0.7);
+        p
+    }
+
+    fn utterance_state(
+        progress: Progress,
+        finish_at: Option<Instant>,
+        worker: Option<JoinHandle<()>>,
+    ) -> SessionState {
+        SessionState {
+            ctrl_tx: mpsc::channel().0,
+            worker,
+            stop_signal: Arc::default(),
+            progress,
+            finalize_wait_ms: FINALIZE_WAIT_MS,
+            utterance: Some(Utterance {
+                session_id: "s1".into(),
+                finish_at,
+            }),
+        }
+    }
+
+    fn incomplete_reason(outcome: UtteranceOutcome) -> String {
+        match outcome {
+            UtteranceOutcome::Incomplete { reason, .. } => reason,
+            other => panic!("expected Incomplete, got {other:?}"),
+        }
+    }
+
+    // 只有服务端干净收尾才采用流结果。
+    #[test]
+    fn utterance_accepts_only_clean_finish() {
+        let out = utterance_verdict(&progress_with("你好", Some(CLOSE_CLIENT_FINISH)), None);
+        assert_eq!(
+            out,
+            UtteranceOutcome::Complete {
+                text: "你好".into(),
+                credits: 0.7
+            }
+        );
+    }
+
+    // 回归点：任何拿不准的收尾都要回退文件转写，不能把半截文字当结果；已扣积分要带出去。
+    #[test]
+    fn utterance_rejects_partial_results() {
+        // 中途被服务端关（余额不足 / 超时长）：已有的 Final 只是前半段。
+        let out = utterance_verdict(&progress_with("前半", Some("insufficient_credits")), None);
+        assert_eq!(
+            out,
+            UtteranceOutcome::Incomplete {
+                reason: "closed by server: insufficient_credits".into(),
+                credits: 0.7
+            }
+        );
+        // Error 帧收尾：没有 close_reason。
+        incomplete_reason(utterance_verdict(&progress_with("前半", None), None));
+        // 尾句只有 partial、没等到 Final。
+        let p = progress_with("前半", Some(CLOSE_CLIENT_FINISH));
+        p.tail_open.store(true, Ordering::Relaxed);
+        incomplete_reason(utterance_verdict(&p, None));
+        // 有人声的录音却一个字没有。
+        let p = progress_with("", Some(CLOSE_CLIENT_FINISH));
+        assert_eq!(
+            incomplete_reason(utterance_verdict(&p, None)),
+            "empty transcript"
+        );
+    }
+
+    // 超时 / 断线 / 没发过 Finish 都要立刻放手，不能让用户干等。
+    #[test]
+    fn utterance_gives_up_on_timeout_and_dead_worker() {
+        let expired = Instant::now().checked_sub(UTTERANCE_WAIT);
+        let s = utterance_state(progress_with("前半", None), expired, None);
+        assert_eq!(incomplete_reason(collect_utterance(s)), "timeout");
+
+        let dead = thread::spawn(|| {});
+        while !dead.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let started = Instant::now();
+        let s = utterance_state(
+            progress_with("前半", None),
+            Some(Instant::now()),
+            Some(dead),
+        );
+        assert_eq!(incomplete_reason(collect_utterance(s)), "connection lost");
+        assert!(started.elapsed() < UTTERANCE_WAIT / 2);
+
+        let s = utterance_state(progress_with("前半", None), None, None);
+        assert_eq!(incomplete_reason(collect_utterance(s)), "finish never sent");
+    }
+
+    // 收尾标志在等待期间才到：要等到它，而不是看一眼就放弃。
+    #[test]
+    fn utterance_waits_for_stream_end() {
+        let p = progress_with("你好", Some(CLOSE_CLIENT_FINISH));
+        let ended = p.stream_ended.clone();
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            ended.store(true, Ordering::Release);
+        });
+        let out = collect_utterance(utterance_state(p, Some(Instant::now()), Some(worker)));
+        assert!(matches!(out, UtteranceOutcome::Complete { .. }));
+    }
+
+    /// 假 SaaS 服务端：校验握手路径与 start 帧，收到音频回 partial；`finish` 后按真实顺序
+    /// 发 final → closed。`drop_after_audio` = 收到第一帧音频就断开。返回 (base_url, 句柄)，
+    /// 句柄 join 得到收到的音频字节数。
+    fn fake_saas(drop_after_audio: bool) -> (String, JoinHandle<usize>) {
+        use tungstenite::Message;
+        use tungstenite::handshake::server::{Request, Response};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            #[allow(clippy::result_large_err)]
+            let check_path = |req: &Request, resp: Response| {
+                assert_eq!(req.uri().path(), "/api/ai/v4/tools/OL-TL-RT-007/stream");
+                Ok(resp)
+            };
+            let mut ws = tungstenite::accept_hdr(tcp, check_path).unwrap();
+            let mut audio_bytes = 0;
+            while let Ok(msg) = ws.read() {
+                let replies: Vec<serde_json::Value> = match msg {
+                    Message::Text(t) => {
+                        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                        if v["type"] == "start" {
+                            assert_eq!(v["params"]["vocabulary"]["晶振"], 4);
+                            vec![json!({"type":"ready","sessionId":"x","startedAt":0})]
+                        } else {
+                            assert_eq!(v["type"], "finish");
+                            vec![
+                                json!({"type":"final","sentenceId":1,"text":"换一颗晶振。"}),
+                                json!({"type":"closed","reason":"client_finish","totalCredits":0.7}),
+                            ]
+                        }
+                    }
+                    Message::Binary(b) => {
+                        audio_bytes += b.len();
+                        if drop_after_audio {
+                            return audio_bytes;
+                        }
+                        vec![json!({"type":"partial","sentenceId":1,"text":"换一颗金正"})]
+                    }
+                    _ => vec![],
+                };
+                for r in replies {
+                    ws.send(Message::Text(r.to_string())).unwrap();
+                }
+            }
+            audio_bytes
+        });
+        (base_url, server)
+    }
+
+    /// 真 SDK + 真 worker 连上假服务端，返回可直接 collect 的会话，以及错误 / 关闭事件计数。
+    fn open_against(base_url: String) -> (SessionState, Arc<AtomicI64>) {
+        use tauri::Listener;
+
+        let client = openloaf_saas::SaaSClient::new(openloaf_saas::SaaSClientConfig {
+            base_url,
+            access_token: Some("test".into()),
+            ..Default::default()
+        });
+        let vocabulary = Some(BTreeMap::from([("晶振".to_string(), 4)]));
+        let params = rt007_params(RealtimeAsrLlmOlTlRt002Lang::Zh, vocabulary, None);
+        let sess = client
+            .tools_v4()
+            .realtime_asr_ol_tl_rt_007(&params)
+            .unwrap();
+
+        let app = tauri::test::mock_app();
+        let alarms = Arc::new(AtomicI64::new(0));
+        for ev in [EVENT_ERROR, EVENT_CLOSED, EVENT_READY] {
+            let alarms = alarms.clone();
+            app.listen_any(ev, move |_| {
+                alarms.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        let handle = app.handle().clone();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel();
+        let progress = Progress::default();
+        let stop_signal = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (stop, progress) = (stop_signal.clone(), progress.clone());
+            thread::spawn(move || {
+                let backend = Box::new(SaasRealtimeBackend::new(sess));
+                run_worker(handle, backend, ctrl_rx, stop, progress, true);
+            })
+        };
+        let state = SessionState {
+            ctrl_tx,
+            worker: Some(worker),
+            stop_signal,
+            progress,
+            finalize_wait_ms: FINALIZE_WAIT_MS,
+            utterance: Some(Utterance {
+                session_id: "s1".into(),
+                finish_at: None,
+            }),
+        };
+        (state, alarms)
+    }
+
+    // 全链路：握手 → 推流 → Finish → final / closed → 采用结果；Finish 之后的帧不能再发出去。
+    #[test]
+    fn utterance_stream_end_to_end() {
+        let (base_url, server) = fake_saas(false);
+        let (mut state, alarms) = open_against(base_url);
+        for _ in 0..5 {
+            state.ctrl_tx.send(Control::Audio(vec![0; 3200])).unwrap();
+        }
+        state.ctrl_tx.send(Control::Finish).unwrap();
+        state.ctrl_tx.send(Control::Audio(vec![0; 3200])).unwrap();
+        state.utterance.as_mut().unwrap().finish_at = Some(Instant::now());
+        assert_eq!(
+            collect_utterance(state),
+            UtteranceOutcome::Complete {
+                text: "换一颗晶振。".into(),
+                credits: 0.7
+            }
+        );
+        assert_eq!(server.join().unwrap(), 5 * 3200);
+        assert_eq!(alarms.load(Ordering::Relaxed), 0);
+    }
+
+    // 录音中途断线：不惊动前端（否则会中止录音），松手后立刻回退而不是等满超时。
+    #[test]
+    fn utterance_stream_lost_midway_falls_back_quietly() {
+        let (base_url, server) = fake_saas(true);
+        let (mut state, alarms) = open_against(base_url);
+        for _ in 0..30 {
+            let _ = state.ctrl_tx.send(Control::Audio(vec![0; 3200]));
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.join().unwrap();
+        let released = Instant::now();
+        let _ = state.ctrl_tx.send(Control::Finish);
+        state.utterance.as_mut().unwrap().finish_at = Some(released);
+        assert_eq!(
+            incomplete_reason(collect_utterance(state)),
+            "connection lost"
+        );
+        assert!(released.elapsed() < UTTERANCE_WAIT / 2);
+        assert_eq!(alarms.load(Ordering::Relaxed), 0);
+    }
+
+    // 语种只给一个提示；auto 不传，让上游自己判定中英混说。
+    #[test]
+    fn rt007_params_map_language_and_leave_disfluency_off() {
+        let p = rt007_params(RealtimeAsrLlmOlTlRt002Lang::Zh, None, None);
+        assert_eq!(p.language_hints, Some(vec!["zh".to_string()]));
+        assert!(p.disfluency_removal_enabled.is_none());
+        let p = rt007_params(RealtimeAsrLlmOlTlRt002Lang::Auto, None, None);
+        assert!(p.language_hints.is_none());
+    }
+
     fn drain_audio(rx: &mpsc::Receiver<Control>) -> Vec<Vec<u8>> {
         rx.try_iter()
             .filter_map(|c| match c {
@@ -1246,6 +1720,10 @@ mod tests {
         let got = drain_audio(&rx);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].len(), PREROLL_MAX_BYTES);
+        // 丢过帧要留痕：整句会话据此放弃，否则会拿中间缺一截的音频当完整结果。
+        assert!(preroll_overflowed());
+        preroll_arm();
+        assert!(!preroll_overflowed());
 
         // 关闭后缓冲清空，残留不会串进下一次会话。
         preroll_push(vec![5]);

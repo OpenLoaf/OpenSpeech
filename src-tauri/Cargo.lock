@@ -4528,9 +4528,9 @@ dependencies = [
 
 [[package]]
 name = "openloaf-saas"
-version = "0.3.22"
+version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a775b112f3f2a92df2731b5027545528641baa5e8dfdff150cb9be4f97d33417"
+checksum = "ba253874c07637346ae2062f0329feca020daf1f2314ac1f2adf950958bdf08b"
 dependencies = [
  "serde",
  "serde_json",

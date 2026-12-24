@@ -80,8 +80,8 @@ pub fn serve<R: Read, W: Write>(
                 };
                 protocol::write_event(out, &ev)?;
             }
-            Command::Start => match engine.clone() {
-                Some(e) => stream = Some(e.open_stream()),
+            Command::Start(vocabulary) => match engine.clone() {
+                Some(e) => stream = Some(e.open_stream(&vocabulary)),
                 None => {
                     protocol::write_event(
                         out,
@@ -127,6 +127,7 @@ fn emit_updates<W: Write>(out: &mut W, updates: &mut Vec<StreamUpdate>) -> io::R
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// 假引擎：每次喂音频吐当前累计采样数的 Partial，finish 时吐 Final。
     pub struct FakeEngine(pub String);
@@ -139,7 +140,10 @@ pub(crate) mod tests {
         fn model_id(&self) -> &str {
             &self.0
         }
-        fn open_stream(self: Arc<Self>) -> Box<dyn LocalAsrStream> {
+        fn open_stream(
+            self: Arc<Self>,
+            _vocabulary: &BTreeMap<String, u8>,
+        ) -> Box<dyn LocalAsrStream> {
             Box::new(FakeStream {
                 seen: 0,
                 finished: false,
@@ -197,7 +201,7 @@ pub(crate) mod tests {
     fn full_session_emits_partials_then_final_then_end() {
         let evs = run_script(&[
             load("m"),
-            Command::Start,
+            Command::Start(BTreeMap::new()),
             Command::Audio(vec![0.0; 160]),
             Command::Finish,
         ]);
@@ -234,7 +238,7 @@ pub(crate) mod tests {
     fn aborted_stream_emits_nothing() {
         let evs = run_script(&[
             load("m"),
-            Command::Start,
+            Command::Start(BTreeMap::new()),
             Command::Abort,
             Command::Audio(vec![0.0; 160]),
         ]);

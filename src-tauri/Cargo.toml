@@ -44,7 +44,7 @@ keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sy
 tokio = { version = "1.52.1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
 reqwest = { version = "0.13.2", default-features = false, features = ["rustls", "http2", "json", "multipart", "stream"] }
 enigo = "0.6.1"
-openloaf-saas = "=0.3.22"
+openloaf-saas = "=0.3.23"
 base64 = "0.22"
 hmac = "0.12"
 sha1 = "0.10"
@@ -100,6 +100,8 @@ tauri-plugin-single-instance = "2"
 # 是 reqwest 启动时间接 install 的；独立 example binary 没有这条链路，需要
 # 显式 install，否则 tungstenite 升级 TLS 时直接 panic。
 [dev-dependencies]
+# mock_app：给需要 AppHandle 的 worker 写集成测试
+tauri = { version = "2", features = ["test"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # OGG/Opus 解码——asr/meeting 单测 + examples 烟雾测试用，把现成的
 # .claude/skills/openspeech-prompt-eval/cases/*/audio.ogg（Ogg/Opus, 16k mono）

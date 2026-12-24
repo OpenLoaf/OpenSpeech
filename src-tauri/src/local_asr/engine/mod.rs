@@ -6,8 +6,10 @@
 // 引擎只在推理子进程里实例化（见 local_asr/host），主进程不持有模型。新增引擎
 // 类型只需在 catalog::EngineSpec 加变体 + 在 load() 里分派，不碰调用方。
 
+mod hotwords;
 mod sherpa_transducer;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -28,7 +30,8 @@ pub enum StreamUpdate {
 
 pub trait LocalAsrEngine: Send + Sync {
     fn model_id(&self) -> &str;
-    fn open_stream(self: Arc<Self>) -> Box<dyn LocalAsrStream>;
+    /// `vocabulary`：本次会话的热词（词 → 权重）。每次会话都重新给，词典改完下一句就生效。
+    fn open_stream(self: Arc<Self>, vocabulary: &BTreeMap<String, u8>) -> Box<dyn LocalAsrStream>;
 }
 
 pub trait LocalAsrStream: Send {
@@ -59,12 +62,14 @@ pub fn load(
             decoder,
             joiner,
             tokens,
+            tail_padding_ms,
         } => Arc::new(sherpa_transducer::SherpaTransducerEngine::load(
             spec.id,
             &dir.join(encoder),
             &dir.join(decoder),
             &dir.join(joiner),
             &dir.join(tokens),
+            tail_padding_ms,
             threads,
         )?),
     })
@@ -95,7 +100,7 @@ pub fn inference_threads() -> i32 {
 /// 离线整段识别：把整段音频喂进流式引擎，拼接所有句子。真模型测试对照用。
 #[cfg(test)]
 fn transcribe_samples(engine: SharedEngine, samples: &[f32]) -> String {
-    let mut stream = engine.open_stream();
+    let mut stream = engine.open_stream(&BTreeMap::new());
     let mut updates = Vec::new();
     // 分块喂入，贴近实时路径的解码节奏，也避免一次性给 onnxruntime 过大的输入。
     for chunk in samples.chunks(SAMPLE_RATE as usize / 10) {
@@ -200,6 +205,7 @@ mod tests {
             decoder,
             joiner,
             tokens,
+            tail_padding_ms,
         } = spec.engine;
         let load_dir = |d: &Path| -> Result<SharedEngine, LocalAsrError> {
             Ok(Arc::new(sherpa_transducer::SherpaTransducerEngine::load(
@@ -208,6 +214,7 @@ mod tests {
                 &d.join(decoder),
                 &d.join(joiner),
                 &d.join(tokens),
+                tail_padding_ms,
                 inference_threads(),
             )?))
         };
@@ -229,7 +236,7 @@ mod tests {
             threads: inference_threads(),
         };
         protocol::write_command(&mut input, &Command::Load(req)).unwrap();
-        protocol::write_command(&mut input, &Command::Start).unwrap();
+        protocol::write_command(&mut input, &Command::Start(BTreeMap::new())).unwrap();
         for chunk in samples.chunks(160) {
             protocol::write_command(&mut input, &Command::Audio(chunk.to_vec())).unwrap();
         }

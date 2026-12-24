@@ -48,6 +48,8 @@ pub async fn transcribe_and_refine<R: Runtime>(
     // 用 ASR 输出填充，前端传空串占位即可。
     refine: Option<RefineChatInput>,
     clipboard_fallback: bool,
+    // 透传给 transcribe_recording_file：本次听写边说边传的整句会话。
+    live_session_id: Option<String>,
 ) -> Result<TranscribeAndRefineResult, String> {
     // 1. ASR：直接复用现有命令函数，自动走完整 dispatch + 全 backend + fallback。
     let asr = transcribe_recording_file(
@@ -58,6 +60,7 @@ pub async fn transcribe_and_refine<R: Runtime>(
         provider,
         asr_system_prompt,
         asr_vocabulary,
+        live_session_id,
     )
     .await;
     let (raw_text, asr_variant, provider_kind, credits_asr) = match asr {

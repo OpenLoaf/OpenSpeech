@@ -174,7 +174,10 @@ ASR core rules 是约 150 字的三语短规则：用 Domains/HotWords/History/T
 - ASR 阶段的 system_prompt 与 `aiRefine.enabled` **解耦**：refine.enabled 只决定"录音结束后是否做文本清洗"，跟 ASR 阶段是否带识别偏置无关。即使关掉 AI 优化（直接落原文），ASR 阶段仍会带 system_prompt。
 - `includeHistory === false` ⇒ 不出 ConversationHistory 段；其他段不变。`skipHistory: true` 同等效果（phase 2 翻译用）。`refineContext: true` 除去 history 外还精简 MessageContext / TargetApp（听写 refine 用）。
 - **不主动截断**长度。SDK 建议 ≤ 2000 字，超过时 Rust 侧 `[transcribe] asr_short system_prompt chars=N exceeds the SDK-recommended 2000-char soft limit` warn 暴露真实长度，由用户自行精简。
-- ASR（文件转写 / UTTERANCE 主路径，2026-09 起）：走 **OL-TL-010（Qwen-Audio-3.1）+ `vocabulary`**。
+- ASR（UTTERANCE + SaaS 主路径，2026-12 起）：录音期间走 **OL-TL-RT-007 + `vocabulary` + `context`**
+  边说边传，热词和 context 的拼法与下面 RT-005 相同。`disfluency_removal_enabled` 不开：口水词
+  归 refine 管，关掉 AI 优化的用户要的是原话。没有干净收尾就退回下一条的文件转写。
+- ASR（文件转写：历史重试、UTTERANCE 的退路，2026-09 起）：走 **OL-TL-010（Qwen-Audio-3.1）+ `vocabulary`**。
   3.1 会整条丢弃 system 消息，所以词典偏置改由 `buildAsrVocabulary()` 拼即时热词表
   （用户词典 term 权重 4，所选领域关键词 / Trending 权重 2，≤1000 词、每词 ≤64 字；
   **不取 aliases**，那是错误写法）。`system_prompt` 仍然照常组装并随请求传给 Rust，
@@ -185,6 +188,8 @@ ASR core rules 是约 150 字的三语短规则：用 Domains/HotWords/History/T
   每条作一个 user 轮次，超 400 字整条跳过不截断。不带 MessageContext / TargetApp——
   上游把 context 当成真实对话，requestTime / deviceName 会被当成用户说过的话。
   实测热词只在 Final 生效，partial 仍可能是同音错字。腾讯 / 阿里 BYOK realtime 没有等价字段，打 warn 后丢弃。
+- ASR（本地模型）：热词表同上，按会话传给 sherpa（`modified_beam_search`，用户词典每 token +2.0、
+  其余 +1.0）；没有 context 输入。编码规则与坑见 `src-tauri/src/local_asr/engine/hotwords.rs`。
 - 换代依据与 A/B 数据见 `docs/proposals/qwen-audio-3.1-asr.md` §九。
 - refine：合并到 system_prompt 后前端**不再**单独传 `hotwords / historyEntries / requestTime / targetApp / domains` 给 Rust。Rust `build_context_message` 这些字段全 None ⇒ return None ⇒ messages 变为 `[system, user]` 两条；struct 字段保留作为兼容兜底。
 - 详细日志：前端 `console.info` 各调用点打 `len=N chars`；ASR 路径 Rust 侧 `log::info!` 打 chars/bytes/lines + 前 200 字预览（换行替成 ⏎），`log::debug!` 打全文。

@@ -45,6 +45,7 @@ use crate::asr::tencent::file::{
 use crate::audio;
 use crate::db;
 use crate::openloaf::{RefreshOutcome, SharedOpenLoaf, handle_session_expired};
+use crate::stt::UtteranceOutcome;
 
 const ERR_UNAUTHORIZED: &str = "unauthorized";
 const ERR_NOT_AUTHENTICATED: &str = "not authenticated";
@@ -68,7 +69,7 @@ pub const ERR_TRANSCRIBE_TIMEOUT: &str = "transcribe_timeout";
 #[serde(rename_all = "camelCase")]
 pub struct TranscribeFileResult {
     pub text: String,
-    /// 实际命中的接口（"asrShort" / "asrLong"）。前端可用于显示来源 / 计费提示。
+    /// 实际命中的接口（"asrStream" / "asrShort" / "asrLong"）。前端可用于显示来源 / 计费提示。
     pub variant: String,
     pub credits_consumed: f64,
     /// 实际承载本次转写的 vendor + 通道（与 history.provider_kind 列对齐）。
@@ -156,6 +157,10 @@ fn system_prompt_preview(s: &str, max_chars: usize) -> String {
     buf
 }
 
+/// 取一段录音的文字。`live_session_id` 有值时先认领录音期间已经边说边传的整句会话
+/// （见 stt 模块「整句会话」），拿到完整结果就不再上传文件；否则照常转写录音文件。
+// tauri command 的参数一一对应前端 invoke 的 JSON 字段，收成结构体反而要改前后端协议。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn transcribe_recording_file<R: Runtime>(
     app: AppHandle<R>,
@@ -165,6 +170,65 @@ pub async fn transcribe_recording_file<R: Runtime>(
     provider: Option<ProviderRef>,
     system_prompt: Option<String>,
     // Qwen-Audio-3.1 即时热词（词 → 权重）。前端 buildAsrVocabulary() 拼，这里再清洗一次。
+    vocabulary: Option<BTreeMap<String, u8>>,
+    live_session_id: Option<String>,
+) -> Result<TranscribeFileResult, String> {
+    let mut stream_credits = 0.0;
+    if let Some(id) = live_session_id {
+        let started = std::time::Instant::now();
+        let outcome = tauri::async_runtime::spawn_blocking(move || crate::stt::take_utterance(&id))
+            .await
+            .map_err(|e| format!("take utterance join: {e}"))?;
+        let waited = started.elapsed().as_millis();
+        match outcome {
+            Some(UtteranceOutcome::Complete { text, credits }) => {
+                log::info!(
+                    "[transcribe] utterance stream used audio={audio_path} duration_ms={duration_ms} wait_ms={waited} chars={} credits={credits}",
+                    text.chars().count()
+                );
+                return Ok(TranscribeFileResult {
+                    text,
+                    variant: "asrStream".into(),
+                    credits_consumed: credits,
+                    provider_kind: provider_kind_str(&DictationBackend::SaasRealtime).to_string(),
+                });
+            }
+            Some(UtteranceOutcome::Incomplete { reason, credits }) => {
+                log::warn!(
+                    "[transcribe] utterance stream unusable ({reason}) wait_ms={waited}, falling back to file audio={audio_path}"
+                );
+                crate::stt::clear_live_text(&app);
+                stream_credits = credits;
+            }
+            None => log::info!(
+                "[transcribe] no utterance stream for this recording, using file audio={audio_path}"
+            ),
+        }
+    }
+    transcribe_file_with_provider(
+        app,
+        audio_path,
+        duration_ms,
+        lang,
+        provider,
+        system_prompt,
+        vocabulary,
+    )
+    .await
+    .map(|mut r| {
+        // 流已经扣掉的积分也算在这次听写头上，历史里的花费才对得上账单。
+        r.credits_consumed += stream_credits;
+        r
+    })
+}
+
+async fn transcribe_file_with_provider<R: Runtime>(
+    app: AppHandle<R>,
+    audio_path: String,
+    duration_ms: u64,
+    lang: Option<String>,
+    provider: Option<ProviderRef>,
+    system_prompt: Option<String>,
     vocabulary: Option<BTreeMap<String, u8>>,
 ) -> Result<TranscribeFileResult, String> {
     let provider_ref = provider.unwrap_or_else(default_saas_provider_ref);
@@ -291,11 +355,15 @@ pub async fn transcribe_recording_file<R: Runtime>(
             if system_prompt.is_some() {
                 log::info!("[transcribe] local file ignores system_prompt");
             }
-            warn_vocabulary_ignored(&vocabulary, "local file");
             let sub = audio::validated_recording_subpath(&audio_path)?;
             let abs = db::recordings_dir(&app)?.join(sub);
             tauri::async_runtime::spawn_blocking(move || {
-                crate::local_asr::transcribe_file(&app, &model_id, &abs)
+                crate::local_asr::transcribe_file(
+                    &app,
+                    &model_id,
+                    &abs,
+                    vocabulary.unwrap_or_default(),
+                )
             })
             .await
             .map_err(|e| format!("local transcribe join: {e}"))?

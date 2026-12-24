@@ -21,6 +21,9 @@ pub enum EngineSpec {
         decoder: &'static str,
         joiner: &'static str,
         tokens: &'static str,
+        /// 松手后补的尾部静音（毫秒）。流式模型凑满一个 chunk 才解码，补得比 chunk 短
+        /// 会丢掉句尾，所以按模型的 chunk 大小给，换模型必须一起改。
+        tail_padding_ms: u32,
     },
 }
 
@@ -64,43 +67,85 @@ pub struct ModelSpec {
     pub engine: EngineSpec,
 }
 
-pub const CATALOG: &[ModelSpec] = &[ModelSpec {
-    id: "xasr-zh-en-streaming-160ms-int8",
-    display_name: "X-ASR",
-    author: "GilgameshWind",
-    license: "Apache-2.0",
-    homepage: "https://huggingface.co/GilgameshWind/X-ASR-zh-en",
-    languages: &["zh", "en"],
-    disk_bytes: 169_229_000,
-    memory_mb: 550,
-    streaming: true,
-    punctuation: true,
-    archive: ArchiveSpec {
-        // 自建镜像在前（国内腾讯 CDN 回源 R2 → R2 自定义域），GitHub 官方 release 兜底。
-        // 路径按归档文件名定、内容由 sha256 锁死，永不覆盖；换归档 = 换文件名。
-        urls: &[
-            "https://openspeech-cdn.hexems.com/models/asr/sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
-            "https://openspeech-r2.hexems.com/models/asr/sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+// 顺序 = 设置页展示顺序，第一个是默认推荐。两个 X-ASR 权重同源，只差 chunk：
+// chunk 越大一次看到的上下文越多、越准，但边说边出的文字也刷新得越慢。
+pub const CATALOG: &[ModelSpec] = &[
+    ModelSpec {
+        id: "xasr-zh-en-streaming-1920ms-int8",
+        display_name: "X-ASR Accurate",
+        author: "GilgameshWind",
+        license: "Apache-2.0",
+        homepage: "https://huggingface.co/GilgameshWind/X-ASR-zh-en",
+        languages: &["zh", "en"],
+        disk_bytes: 169_213_469,
+        memory_mb: 680,
+        streaming: true,
+        punctuation: true,
+        archive: ArchiveSpec {
+            urls: &[
+                "https://openspeech-cdn.hexems.com/models/asr/sherpa-onnx-x-asr-1920ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+                "https://openspeech-r2.hexems.com/models/asr/sherpa-onnx-x-asr-1920ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-1920ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+            ],
+            sha256: "fdae310438a22e4acba3ae8280320d25365e66da269fcac2a906c98c51e705e4",
+            bytes: 133_894_723,
+            format: ArchiveFormat::TarBz2,
+            strip_prefix: "sherpa-onnx-x-asr-1920ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05",
+        },
+        files: &[
+            "encoder.int8.onnx",
+            "decoder.onnx",
+            "joiner.int8.onnx",
+            "tokens.txt",
         ],
-        sha256: "8a6fca056e1a342546edd78be4d50274e2c01898e7b8ae8fc336f6410319c399",
-        bytes: 133_898_007,
-        format: ArchiveFormat::TarBz2,
-        strip_prefix: "sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05",
+        engine: EngineSpec::SherpaOnlineTransducer {
+            encoder: "encoder.int8.onnx",
+            decoder: "decoder.onnx",
+            joiner: "joiner.int8.onnx",
+            tokens: "tokens.txt",
+            tail_padding_ms: 2500,
+        },
     },
-    files: &[
-        "encoder.int8.onnx",
-        "decoder.onnx",
-        "joiner.int8.onnx",
-        "tokens.txt",
-    ],
-    engine: EngineSpec::SherpaOnlineTransducer {
-        encoder: "encoder.int8.onnx",
-        decoder: "decoder.onnx",
-        joiner: "joiner.int8.onnx",
-        tokens: "tokens.txt",
+    ModelSpec {
+        id: "xasr-zh-en-streaming-160ms-int8",
+        display_name: "X-ASR Fast",
+        author: "GilgameshWind",
+        license: "Apache-2.0",
+        homepage: "https://huggingface.co/GilgameshWind/X-ASR-zh-en",
+        languages: &["zh", "en"],
+        disk_bytes: 169_229_000,
+        memory_mb: 550,
+        streaming: true,
+        punctuation: true,
+        archive: ArchiveSpec {
+            // 自建镜像在前（国内腾讯 CDN 回源 R2 → R2 自定义域），GitHub 官方 release 兜底。
+            // 路径按归档文件名定、内容由 sha256 锁死，永不覆盖；换归档 = 换文件名。
+            urls: &[
+                "https://openspeech-cdn.hexems.com/models/asr/sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+                "https://openspeech-r2.hexems.com/models/asr/sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+            ],
+            sha256: "8a6fca056e1a342546edd78be4d50274e2c01898e7b8ae8fc336f6410319c399",
+            bytes: 133_898_007,
+            format: ArchiveFormat::TarBz2,
+            strip_prefix: "sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05",
+        },
+        files: &[
+            "encoder.int8.onnx",
+            "decoder.onnx",
+            "joiner.int8.onnx",
+            "tokens.txt",
+        ],
+        engine: EngineSpec::SherpaOnlineTransducer {
+            encoder: "encoder.int8.onnx",
+            decoder: "decoder.onnx",
+            joiner: "joiner.int8.onnx",
+            tokens: "tokens.txt",
+            // 0.5s 实测不够（160ms chunk 带 look-ahead，句尾「转换」会丢「换」），1.0s 稳定。
+            tail_padding_ms: 1000,
+        },
     },
-}];
+];
 
 pub fn find(id: &str) -> Option<&'static ModelSpec> {
     CATALOG.iter().find(|m| m.id == id)
@@ -119,6 +164,7 @@ mod tests {
                 decoder,
                 joiner,
                 tokens,
+                tail_padding_ms: _,
             } = m.engine;
             for f in [encoder, decoder, joiner, tokens] {
                 assert!(m.files.contains(&f), "{}: {f} not in files", m.id);

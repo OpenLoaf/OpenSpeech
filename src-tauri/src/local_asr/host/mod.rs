@@ -16,6 +16,7 @@
 pub mod child;
 pub mod protocol;
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, BufWriter};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -410,16 +411,24 @@ pub trait StreamSession: Send {
 
 impl HostSession {
     /// 阻塞直到模型可用（冷启动约 1.5s）并开好流。调用方须在后台线程。
-    pub fn open<R: Runtime>(app: &AppHandle<R>, model_id: &str) -> Result<Self, LocalAsrError> {
+    pub fn open<R: Runtime>(
+        app: &AppHandle<R>,
+        model_id: &str,
+        vocabulary: BTreeMap<String, u8>,
+    ) -> Result<Self, LocalAsrError> {
         session_gate().acquire()?;
-        let opened = Self::open_inner(app, model_id);
+        let opened = Self::open_inner(app, model_id, vocabulary);
         if opened.is_err() {
             session_gate().release();
         }
         opened
     }
 
-    fn open_inner<R: Runtime>(app: &AppHandle<R>, model_id: &str) -> Result<Self, LocalAsrError> {
+    fn open_inner<R: Runtime>(
+        app: &AppHandle<R>,
+        model_id: &str,
+        vocabulary: BTreeMap<String, u8>,
+    ) -> Result<Self, LocalAsrError> {
         let (shared, cmd_tx) = ensure(app, model_id)?;
         wait_loaded(&shared)?;
         let (tx, rx) = mpsc::channel();
@@ -427,7 +436,7 @@ impl HostSession {
             *g = Some(tx);
         }
         cmd_tx
-            .send(Command::Start)
+            .send(Command::Start(vocabulary))
             .map_err(|_| LocalAsrError::EngineExited("start".into()))?;
         Ok(Self {
             cmd_tx,

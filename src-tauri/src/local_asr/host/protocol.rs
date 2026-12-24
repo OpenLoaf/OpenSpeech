@@ -7,6 +7,7 @@
 //
 // 子进程与主进程是同一个二进制，协议两端同版本编译，不做版本协商。
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
@@ -18,8 +19,8 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub enum Command {
     /// 加载模型（已加载同一模型则直接回 Loaded）。
     Load(LoadRequest),
-    /// 开一路新的识别流；上一路未结束的流被丢弃。
-    Start,
+    /// 开一路新的识别流，带本次会话的热词（词 → 权重）；上一路未结束的流被丢弃。
+    Start(BTreeMap<String, u8>),
     /// 16kHz 单声道 f32 采样。
     Audio(Vec<f32>),
     /// 音频送完：冲刷尾句，之后子进程回 End。
@@ -71,7 +72,10 @@ pub fn write_command<W: Write>(w: &mut W, cmd: &Command) -> io::Result<()> {
             TAG_LOAD,
             serde_json::to_vec(req).map_err(|e| io::Error::other(e.to_string()))?,
         ),
-        Command::Start => (TAG_START, Vec::new()),
+        Command::Start(vocabulary) => (
+            TAG_START,
+            serde_json::to_vec(vocabulary).map_err(|e| io::Error::other(e.to_string()))?,
+        ),
         Command::Audio(samples) => (
             TAG_AUDIO,
             samples.iter().flat_map(|s| s.to_le_bytes()).collect(),
@@ -109,7 +113,9 @@ pub fn read_command<R: Read>(r: &mut R) -> io::Result<Option<Command>> {
         TAG_LOAD => {
             Command::Load(serde_json::from_slice(&payload).map_err(|e| bad(e.to_string()))?)
         }
-        TAG_START => Command::Start,
+        TAG_START => {
+            Command::Start(serde_json::from_slice(&payload).map_err(|e| bad(e.to_string()))?)
+        }
         TAG_AUDIO => {
             if !payload.len().is_multiple_of(4) {
                 return Err(bad(format!("audio payload not f32-aligned: {len}")));
@@ -151,7 +157,8 @@ mod tests {
                 dir: "/tmp/模型".into(),
                 threads: 4,
             }),
-            Command::Start,
+            Command::Start(BTreeMap::new()),
+            Command::Start(BTreeMap::from([("负荷跟踪".to_string(), 4)])),
             Command::Audio(vec![0.0, -1.0, 0.5, 1.0]),
             Command::Audio(Vec::new()),
             Command::Finish,
