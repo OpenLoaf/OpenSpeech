@@ -25,7 +25,8 @@ src-tauri/
 │   ├── learning/               语言学习：点词查询、朗读合成与本机缓存
 │   ├── dictionary_agent/       根据用户反复纠正信号自动补词典
 │   ├── local_asr/              本地离线模型：清单 / 下载安装 / 推理引擎 / 推理子进程 host（加模型只改 catalog.rs）
-│   ├── meetings/               会议转写会话（断线重连 + 写出）
+│   ├── meetings/               会议转写会话（断线重连 / 继续录制 / 麦克风断流恢复 / 写出）
+│   ├── voiceprint/             会议声纹：推理子进程 / 认人规则 / 声纹库（换模型看 model.rs 头注释）
 │   ├── hotkey/                 combo / modifierOnly / doubleTap 三路编排
 │   ├── inject/                 文本注入（剪贴板 + 粘贴）
 │   ├── ime/                    macOS 当前输入源判定（IME 会拦截伪造 keydown → 降级整段 paste）

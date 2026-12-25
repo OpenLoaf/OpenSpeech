@@ -39,6 +39,8 @@ log = "0.4"
 cpal = "0.17.3"
 hound = "3.5.1"
 vorbis_rs = "0.5.5"
+# 会议「继续录制」在数据包层面把两段录音拼成一个文件，不重新编码。
+ogg = "0.9"
 zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 tokio = { version = "1.52.1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
@@ -103,10 +105,9 @@ tauri-plugin-single-instance = "2"
 # mock_app：给需要 AppHandle 的 worker 写集成测试
 tauri = { version = "2", features = ["test"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-# OGG/Opus 解码——asr/meeting 单测 + examples 烟雾测试用，把现成的
-# .claude/skills/openspeech-prompt-eval/cases/*/audio.ogg（Ogg/Opus, 16k mono）
-# 解成 PCM16 LE 喂上游。不进 release（cpal 直接给裸 PCM）。
-ogg = "0.9"
+# OGG/Opus 解码（容器解析用上面的 ogg）——asr/meeting 单测 + examples 烟雾测试用，
+# 把现成的 .claude/skills/openspeech-prompt-eval/cases/*/audio.ogg（Ogg/Opus, 16k
+# mono）解成 PCM16 LE 喂上游。不进 release（cpal 直接给裸 PCM）。
 opus = "0.3"
 # 让 examples（test_meeting_speaker_realtime 等）能把 lib 里 log::info!/debug!
 # 输出到 stderr，方便诊断 ws 握手 / 入站帧。release 走 tauri_plugin_log，不走它。

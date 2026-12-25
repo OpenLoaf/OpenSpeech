@@ -48,6 +48,7 @@ mod transcribe;
 mod transcribe_refine;
 mod tray;
 mod update_channel;
+mod voiceprint;
 mod window;
 
 use events::*;
@@ -66,6 +67,14 @@ pub(crate) use window::{show_main_window, toggle_main_window};
 
 /// Command-line switch that makes the binary run as the local ASR inference host.
 pub const LOCAL_ASR_HOST_ARG: &str = local_asr::host::HOST_ARG;
+
+/// Command-line switch that makes the binary run as the speaker embedding host.
+pub const VOICEPRINT_HOST_ARG: &str = voiceprint::HOST_ARG;
+
+/// Entry point of the speaker embedding child process; returns the exit code.
+pub fn run_voiceprint_host() -> i32 {
+    voiceprint::run_host()
+}
 
 /// Entry point of the local ASR inference child process; returns the exit code.
 pub fn run_local_asr_host() -> i32 {
@@ -549,6 +558,7 @@ pub fn run() {
             meetings::meeting_pause,
             meetings::meeting_resume,
             meetings::meeting_stop,
+            meetings::meeting_recover_continuations,
             meetings::meeting_transcript_write,
             meetings::meeting_transcript_load,
             meetings::meeting_transcript_delete,
@@ -575,6 +585,16 @@ pub fn run() {
             local_asr::local_asr_delete,
             local_asr::local_asr_preload,
             local_asr::local_asr_unload,
+            voiceprint::voiceprint_status,
+            voiceprint::voiceprint_download,
+            voiceprint::voiceprint_cancel_download,
+            voiceprint::voiceprint_people,
+            voiceprint::voiceprint_rename_person,
+            voiceprint::voiceprint_merge_people,
+            voiceprint::voiceprint_delete_people,
+            voiceprint::voiceprint_learn_meeting,
+            voiceprint::voiceprint_learn_history,
+            voiceprint::voiceprint_identify_meeting,
             inject::inject_paste,
             inject::inject_type,
             permissions::permission_check_microphone,

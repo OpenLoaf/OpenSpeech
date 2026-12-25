@@ -30,20 +30,31 @@ use crate::asr::byok::{
 };
 use crate::asr::meeting::saas::SaasMeetingProvider;
 use crate::asr::meeting::tencent_speaker::TencentSpeakerProvider;
-use crate::asr::meeting::{MeetingAsrProvider, MeetingEvent, MeetingSession, MeetingSessionConfig};
+use crate::asr::meeting::{
+    MeetingAsrProvider, MeetingEvent, MeetingSegment, MeetingSession, MeetingSessionConfig,
+};
 use crate::audio::is_valid_date_segment;
 use crate::db;
+use crate::meetings::mic_watch::MicWatch;
 use crate::meetings::reconnect::{
     ConnectFailure, OfflineNotice, OfflineOutcome, OfflineRequest, Preflight, ReconnectPolicy,
     stay_offline_until_reconnected,
 };
-use crate::meetings::writers::{MeetingAudioWriter, MeetingTranscriptAppender};
+use crate::meetings::recorder::{Recorder, RecordingFiles};
 use crate::openloaf::{RefreshOutcome, SharedOpenLoaf, handle_session_expired};
+use crate::voiceprint::{self, IdentifiedSpeaker};
 
+mod mic_watch;
+mod ogg_join;
 mod reconnect;
+mod recorder;
+mod speakers;
 pub mod summary_clipboard;
 mod system_audio;
+pub(crate) mod transcript;
 mod writers;
+
+pub(crate) use system_audio::StreamResampler;
 
 /// 前端订阅的事件名。
 pub const EVENT_READY: &str = "meetings://ready";
@@ -53,6 +64,9 @@ pub const EVENT_ERROR: &str = "meetings://error";
 pub const EVENT_END: &str = "meetings://ended";
 pub const EVENT_STATUS: &str = "meetings://status";
 pub const EVENT_RECONNECTING: &str = "meetings://reconnecting";
+pub const EVENT_MIC: &str = "meetings://mic";
+pub const EVENT_SPEAKER_MERGED: &str = "meetings://speaker-merged";
+pub const EVENT_SPEAKER_IDENTIFIED: &str = "meetings://speaker-identified";
 
 /// 断网后不设重连次数上限：会议继续本地录音，重连一直试到用户结束会议。
 /// 前端收到的 `max_attempts` 固定为这个值（0 = 无上限）。
@@ -123,6 +137,29 @@ pub struct ReconnectPayload {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MicPayload {
+    pub meeting_id: String,
+    /// true = 收不到麦克风声音，正在重开设备；false = 已恢复。
+    pub lost: bool,
+}
+
+/// 两个说话人编号其实是同一个人，已有和后续的句子都改用 `to`。
+#[derive(Debug, Clone, Serialize)]
+pub struct SpeakerMergedPayload {
+    pub meeting_id: String,
+    pub from: i32,
+    pub to: i32,
+}
+
+/// 按声纹认出了说话人；`name` 为 None = 撤回之前的结论。
+#[derive(Debug, Clone, Serialize)]
+pub struct SpeakerIdentifiedPayload {
+    pub meeting_id: String,
+    pub speaker_id: i32,
+    pub name: Option<String>,
+}
+
 /// 全局活动会议状态。一次只允许一场会议——MVP 不做多会议并行。
 ///
 /// session 的所有权交给 worker 线程独占（详见 `event_pump`）：上一版让 worker
@@ -134,7 +171,7 @@ struct ActiveMeeting {
     provider_id: String,
     audio_tx: Sender<Vec<u8>>,
     paused: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<Vec<IdentifiedSpeaker>>>,
     started_at: Instant,
     /// 累计运行毫秒（包含历史 pause 区间之间的活动时间）。
     elapsed_baseline_ms: u64,
@@ -148,6 +185,7 @@ struct ActiveMeeting {
     /// drop 即停止采集。暂停时同样停掉——与「暂停 = 真停麦克风」一致，否则 macOS
     /// 状态栏的录音指示一直亮，用户会以为暂停了还在录。
     system_audio: Option<system_audio::SystemAudio>,
+    mic_watch: MicWatch,
 }
 
 fn active_slot() -> &'static Mutex<Option<ActiveMeeting>> {
@@ -251,6 +289,67 @@ pub struct StartArgs {
     /// 是否同时录系统声音（本机开会时对方的声音）。缺省 = true：老前端不传也能录到对方。
     #[serde(default)]
     pub capture_system_audio: Option<bool>,
+    /// 是否按声纹认人（用户开关）；模型没装时忽略。
+    #[serde(default)]
+    pub identify_speakers: bool,
+    /// 接着一场已结束的会议录，`meeting_id` 就是那一场。
+    #[serde(default)]
+    pub continue_from: Option<ContinueArgs>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContinueArgs {
+    pub audio_path: String,
+    pub transcript_path: String,
+    /// 已录的会议时长，计时从这里接着走。
+    pub duration_ms: u64,
+    /// 原会议开始的真实时间。
+    pub started_at_ms: i64,
+}
+
+const ERR_RECORDING_MISSING: &str = "recording_missing";
+
+/// 一场会议的文件：给前端 / 数据库的相对路径 + 磁盘绝对路径。
+struct MeetingPaths {
+    audio_rel: String,
+    transcript_rel: String,
+    files: RecordingFiles,
+}
+
+fn meeting_paths<R: Runtime>(app: &AppHandle<R>, args: &StartArgs) -> Result<MeetingPaths, String> {
+    validated_meeting_id(&args.meeting_id)?;
+    if let Some(previous) = &args.continue_from {
+        let files = RecordingFiles {
+            audio: recording_file(app, &previous.audio_path)?,
+            transcript: transcript_file(app, &previous.transcript_path)?,
+        };
+        if !files.audio.is_file() || !files.transcript.is_file() {
+            return Err(format!("{ERR_RECORDING_MISSING}: recording files are gone"));
+        }
+        return Ok(MeetingPaths {
+            audio_rel: previous.audio_path.clone(),
+            transcript_rel: previous.transcript_path.clone(),
+            files,
+        });
+    }
+    if !is_valid_date_segment(&args.date) {
+        return Err(format!(
+            "invalid date format (need yyyy-MM-dd): {}",
+            args.date
+        ));
+    }
+    let day_dir = db::ensure_recordings_dir(app)?.join(&args.date);
+    std::fs::create_dir_all(&day_dir).map_err(|e| format!("mkdir {}: {e}", day_dir.display()))?;
+    let (id, date) = (&args.meeting_id, &args.date);
+    Ok(MeetingPaths {
+        audio_rel: format!("recordings/{date}/{id}.ogg"),
+        transcript_rel: format!("recordings/{date}/{id}.jsonl"),
+        files: RecordingFiles {
+            audio: day_dir.join(format!("{id}.ogg")),
+            transcript: day_dir.join(format!("{id}.jsonl")),
+        },
+    })
 }
 
 /// meeting_start 的返回值：前端拿到 paths 后立刻 INSERT 一条 status='in_progress'
@@ -386,6 +485,8 @@ fn meeting_start_impl<R: Runtime>(
         }
     }
 
+    // 握手前就确认文件路径可用：握手一成功云端就开始计费。
+    let paths = meeting_paths(&app, &args)?;
     let provider = build_provider(&app, &args.provider).map_err(|e| {
         log::warn!("[meetings] build_provider failed: {e}");
         e
@@ -438,26 +539,28 @@ fn meeting_start_impl<R: Runtime>(
         },
     );
 
-    // 流式落盘 writers：握手成功后才开文件，避免握手失败留下空 .ogg/.jsonl 孤儿。
-    // create 失败要按顺序清理：transcript 失败时把已开的 audio 文件删掉，免得下次启动
-    // 扫到一个没字幕的孤儿录音。
-    let audio_writer = MeetingAudioWriter::create(&app, &args.meeting_id, &args.date)?;
-    let audio_rel_path = audio_writer.rel_path().to_string();
-    let transcript_writer =
-        match MeetingTranscriptAppender::create(&app, &args.meeting_id, &args.date) {
-            Ok(w) => w,
-            Err(e) => {
-                // audio_writer 拿在手里，drop 会 flush；这里直接放弃 audio 文件最干净。
-                // 不显式 unlink——后续 orphan_scan 会收掉；当下保留可读 OGG 比静默删除更安全。
-                drop(audio_writer);
-                return Err(e);
-            }
-        };
-    let transcript_rel_path = transcript_writer.rel_path().to_string();
+    // 握手成功后才开文件，避免握手失败留下空文件（继续录制则是避免动到原来的文件）。
+    let identify_speakers = args.identify_speakers && voiceprint::is_installed(&app);
+    let recorder = match &args.continue_from {
+        None => Recorder::create(
+            app.clone(),
+            args.meeting_id.clone(),
+            paths.files,
+            identify_speakers,
+        ),
+        Some(previous) => Recorder::continue_from(
+            app.clone(),
+            args.meeting_id.clone(),
+            paths.files,
+            previous.started_at_ms,
+            identify_speakers,
+        ),
+    }?;
 
     let paused = Arc::new(AtomicBool::new(false));
     let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>();
 
+    let elapsed_baseline_ms = args.continue_from.as_ref().map_or(0, |c| c.duration_ms);
     let app_for_worker = app.clone();
     let meeting_id_for_worker = args.meeting_id.clone();
     let paused_for_worker = paused.clone();
@@ -476,8 +579,7 @@ fn meeting_start_impl<R: Runtime>(
                 provider_for_worker,
                 session_config,
                 preflight,
-                audio_writer,
-                transcript_writer,
+                recorder,
             )
         })
         .map_err(|e| format!("spawn meetings worker: {e}"))?;
@@ -499,40 +601,43 @@ fn meeting_start_impl<R: Runtime>(
             paused,
             worker: Some(handle),
             started_at: Instant::now(),
-            elapsed_baseline_ms: 0,
-            audio_rel_path: audio_rel_path.clone(),
-            transcript_rel_path: transcript_rel_path.clone(),
+            elapsed_baseline_ms,
+            audio_rel_path: paths.audio_rel.clone(),
+            transcript_rel_path: paths.transcript_rel.clone(),
             want_system_audio,
             system_audio,
+            mic_watch: MicWatch::new(Instant::now()),
         });
     }
+    spawn_mic_watchdog(app.clone(), args.meeting_id.clone());
 
     let _ = app.emit(
         EVENT_STATUS,
         StatusPayload {
             meeting_id: args.meeting_id,
             status: MeetingStatus::Active,
-            elapsed_ms: 0,
+            elapsed_ms: elapsed_baseline_ms,
         },
     );
 
     Ok(MeetingStartResult {
-        audio_path: audio_rel_path,
-        transcript_path: transcript_rel_path,
+        audio_path: paths.audio_rel,
+        transcript_path: paths.transcript_rel,
     })
 }
 
 /// audio callback / 测试代码喂 PCM16 LE 帧的入口。无激活会议时无 op。
 /// 暂停态时丢帧（不是错误，前端 pause 后 cpal 仍在跑），避免污染识别。
 /// 锁内只 clone Sender 句柄 + 读 atomic，零阻塞：worker 不再共享这把锁。
-pub fn try_send_audio_pcm16(mut pcm16: Vec<u8>) {
-    let Ok(slot) = active_slot().try_lock() else {
+pub fn try_send_audio_pcm16(pcm16: Vec<u8>) {
+    let Ok(mut slot) = active_slot().try_lock() else {
         return;
     };
-    let Some(a) = slot.as_ref() else { return };
+    let Some(a) = slot.as_mut() else { return };
     if a.paused.load(Ordering::Relaxed) {
         return;
     }
+    a.mic_watch.on_frame(Instant::now());
     // 累计帧/字节，每 ~1 秒 (96 帧 ≈ 1024ms 取整) 打一行，让肉眼能看到流量节奏。
     // 静音帧也照样灌（cpal callback 不区分），所以即使没说话这里也会持续累计。
     use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -551,11 +656,78 @@ pub fn try_send_audio_pcm16(mut pcm16: Vec<u8>) {
             BYTES.load(Ordering::Relaxed)
         );
     }
-    // 麦克风帧是主时钟：在这里把同等时长的系统声音叠上去，ASR 与 OGG 拿到同一份混音。
-    if a.system_audio.is_some() {
-        system_audio::mix_into_pcm16(&mut pcm16);
+    a.forward_audio(pcm16);
+}
+
+impl ActiveMeeting {
+    /// 麦克风帧是主时钟：在这里把同等时长的系统声音叠上去，ASR 与 OGG 拿到同一份混音。
+    fn forward_audio(&self, mut pcm16: Vec<u8>) {
+        if self.system_audio.is_some() {
+            system_audio::mix_into_pcm16(&mut pcm16);
+        }
+        let _ = self.audio_tx.send(pcm16);
     }
-    let _ = a.audio_tx.send(pcm16);
+}
+
+/// 看护一场会议的麦克风，规则见 `mic_watch.rs`。会议结束（slot 清空 / 换成别的会议）
+/// 后自行退出；不持有 `audio_tx`，否则 worker 永远等不到通道断开。
+fn spawn_mic_watchdog<R: Runtime>(app: AppHandle<R>, meeting_id: String) {
+    let spawned = thread::Builder::new()
+        .name("openspeech-meetings-mic".into())
+        .spawn(move || {
+            let restarting = Arc::new(AtomicBool::new(false));
+            loop {
+                thread::sleep(mic_watch::TICK);
+                let actions = {
+                    let mut slot = active_slot().lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(a) = slot.as_mut().filter(|a| a.meeting_id == meeting_id) else {
+                        return;
+                    };
+                    if a.paused.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let actions = a.mic_watch.tick(Instant::now());
+                    if let Some(gap) = actions.pad {
+                        a.forward_audio(mic_watch::silence(gap));
+                    }
+                    actions
+                };
+                if let Some(lost) = actions.lost_changed {
+                    log::warn!("[meetings] microphone lost={lost}");
+                    let _ = app.emit(
+                        EVENT_MIC,
+                        MicPayload {
+                            meeting_id: meeting_id.clone(),
+                            lost,
+                        },
+                    );
+                }
+                if actions.restart && !restarting.swap(true, Ordering::AcqRel) {
+                    restart_mic_in_background(app.clone(), restarting.clone());
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("[meetings] spawn mic watchdog failed: {e}");
+    }
+}
+
+/// 开流最多要等 3 秒（蓝牙耳机更久），放在独立线程，不耽误看门狗继续补静音。
+fn restart_mic_in_background<R: Runtime>(app: AppHandle<R>, restarting: Arc<AtomicBool>) {
+    let done = restarting.clone();
+    let spawned = thread::Builder::new()
+        .name("openspeech-meetings-mic-restart".into())
+        .spawn(move || {
+            match crate::audio::restart_meeting_input(app) {
+                Ok(()) => log::info!("[meetings] microphone stream reopened"),
+                Err(e) => log::warn!("[meetings] reopen microphone failed: {e}"),
+            }
+            done.store(false, Ordering::Release);
+        });
+    if let Err(e) = spawned {
+        log::warn!("[meetings] spawn mic restart failed: {e}");
+        restarting.store(false, Ordering::Release);
+    }
 }
 
 #[tauri::command]
@@ -587,6 +759,7 @@ pub fn meeting_resume<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let a = slot.as_mut().ok_or("no active meeting")?;
     let mut restart_system_audio = false;
     if a.paused.load(Ordering::Relaxed) {
+        a.mic_watch.reset(Instant::now());
         a.paused.store(false, Ordering::Relaxed);
         a.started_at = Instant::now();
         restart_system_audio = a.want_system_audio && a.system_audio.is_none();
@@ -626,6 +799,8 @@ pub struct MeetingStopResult {
     /// Rust 侧是否已经把 history 主行落库。前端见 true 就跳过自己那次 insert，
     /// 只补 speaker_names / 译文这些增量字段。
     pub history_inserted: bool,
+    /// 按声纹自动认出的说话人。
+    pub identified_speakers: Vec<IdentifiedSpeaker>,
 }
 
 /// `persist` = 这场会议要不要由 Rust 直接落 history 主行。
@@ -691,10 +866,10 @@ fn meeting_stop_impl<R: Runtime>(app: AppHandle<R>) -> Result<StopOutcome, Strin
         )
     };
 
-    if let Some(h) = worker_handle {
-        // worker 会在拿到 EndOfStream / NetworkExit 后自然退出；这里 join 兜底
-        let _ = h.join();
-    }
+    // worker 会在拿到 EndOfStream / NetworkExit 后自然退出；这里 join 兜底
+    let identified_speakers = worker_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
 
     let _ = app.emit(
         EVENT_STATUS,
@@ -711,6 +886,7 @@ fn meeting_stop_impl<R: Runtime>(app: AppHandle<R>) -> Result<StopOutcome, Strin
             audio_path,
             transcript_path,
             history_inserted: false,
+            identified_speakers,
         },
         meeting_id,
         provider_kind,
@@ -760,8 +936,7 @@ fn plain_transcript_from_jsonl(abs: &std::path::Path) -> Result<String, String> 
 /// 插件的 pool 要等前端 `Database.load()` 之后才在 map 里，会议能开起来就说明
 /// 前端早就 load 过了；真没有就报错交给上层降级。
 ///
-/// `INSERT OR IGNORE`：前端旧版本仍会自己再插一次，主键撞上时静默跳过而不是
-/// 让谁报错。
+/// 行已存在 = 继续录制：只更新内容相关的列，标题、说话人名字、收藏、会议时间都保留。
 async fn persist_meeting_history<R: Runtime>(
     app: &AppHandle<R>,
     result: &MeetingStopResult,
@@ -793,12 +968,17 @@ async fn persist_meeting_history<R: Runtime>(
         return Err("unexpected non-sqlite pool".into());
     };
 
-    let affected = sqlx::query(
+    sqlx::query(
         r#"
-INSERT OR IGNORE INTO history (
+INSERT INTO history (
     id, type, text, status, duration_ms, created_at,
     audio_path, transcript_path, provider_kind, meeting_id
 ) VALUES (?1, 'meeting', ?2, 'success', ?3, ?4, ?5, ?6, ?7, ?8)
+ON CONFLICT(id) DO UPDATE SET
+    text = excluded.text,
+    duration_ms = excluded.duration_ms,
+    audio_path = excluded.audio_path,
+    transcript_path = excluded.transcript_path
 "#,
     )
     .bind(meeting_id)
@@ -811,18 +991,11 @@ INSERT OR IGNORE INTO history (
     .bind(meeting_id)
     .execute(pool)
     .await
-    .map_err(|e| format!("insert meeting history: {e}"))?
-    .rows_affected();
-
-    if affected == 0 {
-        // 该 id 已有行（前端抢先插了 / 重复调用）——目的同样达成。
-        log::info!("[meetings] history row already exists ({meeting_id})");
-    } else {
-        log::info!(
-            "[meetings] history inserted from rust ({meeting_id}, {} chars)",
-            text.chars().count()
-        );
-    }
+    .map_err(|e| format!("save meeting history: {e}"))?;
+    log::info!(
+        "[meetings] history saved from rust ({meeting_id}, {} chars)",
+        text.chars().count()
+    );
     Ok(true)
 }
 
@@ -860,6 +1033,8 @@ fn saas_reconnect_preflight<R: Runtime>(app: &AppHandle<R>) -> Preflight {
 //   3) 连上后按 OGG 实际写入时长锚定 time_offset，新 session 的字幕从这里续接
 //
 // vendor 协议层 Error（鉴权 / 余额 / 引擎未授权）一律不重连，它们重试也没用。
+//
+// 返回按声纹自动认出的说话人。
 #[allow(clippy::too_many_arguments)]
 fn event_pump<R: Runtime>(
     app: AppHandle<R>,
@@ -870,42 +1045,37 @@ fn event_pump<R: Runtime>(
     provider: Arc<dyn MeetingAsrProvider>,
     config: MeetingSessionConfig,
     preflight: Option<Preflight>,
-    mut audio_writer: MeetingAudioWriter,
-    mut transcript_writer: MeetingTranscriptAppender,
-) {
-    let mut sentence_id_offset: i64 = 0;
-    let mut time_offset_ms: u64 = 0;
-    // 当前 session 见过的最大 sentence_id / end_ms，用来在换 session 时累加 offset。
-    let mut max_sid_in_session: i64 = -1;
-    let mut max_end_ms_in_session: u64 = 0;
+    mut recorder: Recorder<R>,
+) -> Vec<IdentifiedSpeaker> {
+    let mut offsets = SessionOffsets {
+        sentence_id: recorder.first_sentence_id(),
+        time_ms: recorder.position_ms(),
+        max_sentence_id: -1,
+    };
+    let end = |recorder: Recorder<R>| {
+        let identified = recorder.finish();
+        let _ = app.emit(EVENT_END, meeting_id.clone());
+        identified
+    };
+    let fail = |recorder: Recorder<R>, code, message| {
+        let identified = recorder.finish();
+        emit_error(&app, &meeting_id, code, message);
+        identified
+    };
 
     loop {
         let exit = run_session(
-            &app,
-            &meeting_id,
             &mut session,
             &audio_rx,
             &paused,
-            sentence_id_offset,
-            time_offset_ms,
-            &mut max_sid_in_session,
-            &mut max_end_ms_in_session,
-            &mut audio_writer,
-            &mut transcript_writer,
+            &mut offsets,
+            &mut recorder,
         );
 
         // 掉线 / 暂停都要换 session：先 drop 旧的（关 WS），再决定怎么重连。
         let dropped_reason = match exit {
-            SessionExit::EndOfStream => {
-                finalize_writers(audio_writer, transcript_writer);
-                let _ = app.emit(EVENT_END, meeting_id.clone());
-                return;
-            }
-            SessionExit::Error { code, message } => {
-                finalize_writers(audio_writer, transcript_writer);
-                emit_error(&app, &meeting_id, code, message);
-                return;
-            }
+            SessionExit::EndOfStream => return end(recorder),
+            SessionExit::Error { code, message } => return fail(recorder, code, message),
             SessionExit::NetworkExit(reason) => {
                 log::warn!("[meetings] session dropped, keep recording offline: {reason}");
                 Some(reason)
@@ -913,13 +1083,6 @@ fn event_pump<R: Runtime>(
             SessionExit::Paused => None,
         };
         drop(session);
-        // 结转 sid：新 session 从 0 重新编号，加上 offset 才不会和前段字幕撞号。
-        // time_offset 要等新 session Ready、掉线期间的音频写完 OGG 后再按 written_ms 锚定。
-        if max_sid_in_session >= 0 {
-            sentence_id_offset += max_sid_in_session + 1;
-        }
-        max_sid_in_session = -1;
-        max_end_ms_in_session = 0;
 
         if dropped_reason.is_none() {
             // 用户暂停：等 resume（paused→false）或 stop（audio_tx 断开）。
@@ -931,12 +1094,11 @@ fn event_pump<R: Runtime>(
                 if let Err(TryRecvError::Disconnected) = audio_rx.try_recv() {
                     break false;
                 }
+                recorder.poll_speakers();
                 thread::sleep(Duration::from_millis(100));
             };
             if !resumed {
-                finalize_writers(audio_writer, transcript_writer);
-                let _ = app.emit(EVENT_END, meeting_id.clone());
-                return;
+                return end(recorder);
             }
         }
 
@@ -957,32 +1119,45 @@ fn event_pump<R: Runtime>(
                 },
                 dropped_reason,
             },
-            &mut |pcm| {
-                if let Err(e) = audio_writer.push_pcm16(pcm) {
-                    log::warn!("[meetings] audio writer push failed: {e}");
-                }
-            },
+            &mut |pcm| recorder.write_audio(pcm),
             &mut |notice| emit_reconnect_notice(&app, &meeting_id, notice),
         );
         match outcome {
             OfflineOutcome::Online(new_session) => {
                 session = new_session;
+                recorder.start_new_session();
                 // 锚到 OGG 实际写入时长（含掉线 / 握手期间写盘的音频）：新 session 的
                 // 字幕 start_ms 从这里续接，与 OGG 中新音频的位置精确对齐。
-                time_offset_ms = audio_writer.written_ms();
+                offsets.start_new_session(recorder.position_ms());
             }
-            OfflineOutcome::Stopped => {
-                // 断网中结束会议：正常收尾，已录音频与已识别字幕照常保存。
-                finalize_writers(audio_writer, transcript_writer);
-                let _ = app.emit(EVENT_END, meeting_id.clone());
-                return;
-            }
-            OfflineOutcome::Fatal { code, message } => {
-                finalize_writers(audio_writer, transcript_writer);
-                emit_error(&app, &meeting_id, code, message);
-                return;
-            }
+            // 断网中结束会议：正常收尾，已录音频与已识别字幕照常保存。
+            OfflineOutcome::Stopped => return end(recorder),
+            OfflineOutcome::Fatal { code, message } => return fail(recorder, code, message),
         }
+    }
+}
+
+/// 云端每次连接都从第 0 句、第 0 毫秒重新计数，换算成整场会议的编号和时间。
+struct SessionOffsets {
+    sentence_id: i64,
+    time_ms: u64,
+    /// 本次连接见过的最大句子编号；-1 = 还没有。
+    max_sentence_id: i64,
+}
+
+impl SessionOffsets {
+    fn start_new_session(&mut self, position_ms: u64) {
+        self.sentence_id += self.max_sentence_id + 1;
+        self.max_sentence_id = -1;
+        self.time_ms = position_ms;
+    }
+
+    fn apply(&mut self, mut segment: MeetingSegment) -> MeetingSegment {
+        self.max_sentence_id = self.max_sentence_id.max(segment.sentence_id);
+        segment.sentence_id += self.sentence_id;
+        segment.start_ms = segment.start_ms.saturating_add(self.time_ms);
+        segment.end_ms = segment.end_ms.saturating_add(self.time_ms);
+        segment
     }
 }
 
@@ -1017,17 +1192,6 @@ fn emit_reconnect_notice<R: Runtime>(app: &AppHandle<R>, meeting_id: &str, notic
     );
 }
 
-/// 同时 finalize 两个 writer。一个失败不阻断另一个——OGG 文件失 EOS 仍能被 ffmpeg
-/// 读前半段，jsonl 失 flush 也能丢 4KB 内的数据，最大化保留可用资产。
-fn finalize_writers(audio: MeetingAudioWriter, transcript: MeetingTranscriptAppender) {
-    if let Err(e) = audio.finalize() {
-        log::warn!("[meetings] audio writer finalize failed: {e}");
-    }
-    if let Err(e) = transcript.finalize() {
-        log::warn!("[meetings] transcript writer finalize failed: {e}");
-    }
-}
-
 enum SessionExit {
     EndOfStream,
     Error {
@@ -1040,19 +1204,12 @@ enum SessionExit {
     Paused,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_session<R: Runtime>(
-    app: &AppHandle<R>,
-    meeting_id: &str,
     session: &mut Box<dyn MeetingSession>,
     audio_rx: &Receiver<Vec<u8>>,
-    paused: &Arc<AtomicBool>,
-    sentence_id_offset: i64,
-    time_offset_ms: u64,
-    max_sid_in_session: &mut i64,
-    max_end_ms_in_session: &mut u64,
-    audio_writer: &mut MeetingAudioWriter,
-    transcript_writer: &mut MeetingTranscriptAppender,
+    paused: &AtomicBool,
+    offsets: &mut SessionOffsets,
+    recorder: &mut Recorder<R>,
 ) -> SessionExit {
     let mut finished = false;
     let mut finish_deadline: Option<Instant> = None;
@@ -1068,9 +1225,7 @@ fn run_session<R: Runtime>(
         loop {
             match audio_rx.try_recv() {
                 Ok(pcm) => {
-                    if let Err(e) = audio_writer.push_pcm16(&pcm) {
-                        log::warn!("[meetings] audio writer push failed: {e}");
-                    }
+                    recorder.write_audio(&pcm);
                     if !paused.load(Ordering::Relaxed) {
                         if let Err(e) = session.send_audio(pcm) {
                             log::warn!("[meetings] send_audio failed: {e}");
@@ -1091,47 +1246,10 @@ fn run_session<R: Runtime>(
 
         // 2) 短超时拉一个事件——保证频繁回到第 1 步排音频。
         let ev = session.next_event(Duration::from_millis(50));
+        recorder.poll_speakers();
         match ev {
-            MeetingEvent::SegmentPartial(s) => {
-                if s.sentence_id > *max_sid_in_session {
-                    *max_sid_in_session = s.sentence_id;
-                }
-                if s.end_ms > *max_end_ms_in_session {
-                    *max_end_ms_in_session = s.end_ms;
-                }
-                let _ = app.emit(
-                    EVENT_PARTIAL,
-                    SegmentPayload {
-                        meeting_id: meeting_id.to_string(),
-                        sentence_id: s.sentence_id + sentence_id_offset,
-                        speaker_id: s.speaker_id,
-                        text: s.text,
-                        start_ms: s.start_ms.saturating_add(time_offset_ms),
-                        end_ms: s.end_ms.saturating_add(time_offset_ms),
-                    },
-                );
-            }
-            MeetingEvent::SegmentFinal(s) => {
-                if s.sentence_id > *max_sid_in_session {
-                    *max_sid_in_session = s.sentence_id;
-                }
-                if s.end_ms > *max_end_ms_in_session {
-                    *max_end_ms_in_session = s.end_ms;
-                }
-                let payload = SegmentPayload {
-                    meeting_id: meeting_id.to_string(),
-                    sentence_id: s.sentence_id + sentence_id_offset,
-                    speaker_id: s.speaker_id,
-                    text: s.text,
-                    start_ms: s.start_ms.saturating_add(time_offset_ms),
-                    end_ms: s.end_ms.saturating_add(time_offset_ms),
-                };
-                // 先落盘后 emit：哪怕 emit 期间 webview crash，磁盘上字幕已落定。
-                if let Err(e) = transcript_writer.append_final(&payload) {
-                    log::warn!("[meetings] transcript append failed: {e}");
-                }
-                let _ = app.emit(EVENT_FINAL, payload);
-            }
+            MeetingEvent::SegmentPartial(s) => recorder.partial(offsets.apply(s)),
+            MeetingEvent::SegmentFinal(s) => recorder.finalized(offsets.apply(s)),
             MeetingEvent::Error { code, message } => {
                 return SessionExit::Error { code, message };
             }
@@ -1231,6 +1349,69 @@ pub fn meeting_scan_orphans<R: Runtime>(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveredContinuation {
+    pub meeting_id: String,
+    pub transcript_path: String,
+    /// 合并后的录音时长。
+    pub duration_ms: u64,
+}
+
+/// 「继续录制」途中崩溃 / 强退留下的半段录音并回原录音。前端启动时调一次，再据返回值
+/// 更新 history 行。扫全部日期目录：被继续的可能是很久以前的会议。
+#[tauri::command]
+pub async fn meeting_recover_continuations<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<Vec<RecoveredContinuation>, String> {
+    let base = db::recordings_dir(&app)?;
+    // webview 重载也会走到这里，正在续录的那场不能动。
+    let active = active_slot()
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .map(|a| a.meeting_id.clone());
+    tauri::async_runtime::spawn_blocking(move || recover_continuations(&base, active.as_deref()))
+        .await
+        .map_err(|e| format!("recover continuations join: {e}"))
+}
+
+fn recover_continuations(
+    base: &std::path::Path,
+    active: Option<&str>,
+) -> Vec<RecoveredContinuation> {
+    let Ok(days) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for day in days.flatten() {
+        let Some(date) = day.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_valid_date_segment(&date) {
+            continue;
+        }
+        for audio in ogg_join::interrupted_in(&day.path()) {
+            let Some(id) = audio.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if active == Some(id) {
+                continue;
+            }
+            match ogg_join::absorb_continuation(&audio).and_then(|_| ogg_join::duration_ms(&audio))
+            {
+                Ok(duration_ms) => out.push(RecoveredContinuation {
+                    meeting_id: id.to_owned(),
+                    transcript_path: format!("recordings/{date}/{id}.jsonl"),
+                    duration_ms,
+                }),
+                Err(e) => log::warn!("[meetings] recover continuation {id} failed: {e}"),
+            }
+        }
+    }
+    out
+}
+
 // ---------- 时间轴文件（jsonl）IO ----------
 //
 // 会议时间轴跟音频文件并列放：`recordings/<yyyy-MM-dd>/<id>.jsonl`，每行一个
@@ -1264,6 +1445,23 @@ fn validated_transcript_subpath(p: &str) -> Result<PathBuf, String> {
     }
     out.push(filename);
     Ok(out)
+}
+
+/// `history.transcript_path` → 磁盘上的绝对路径。
+pub(crate) fn transcript_file<R: Runtime>(
+    app: &AppHandle<R>,
+    transcript_path: &str,
+) -> Result<PathBuf, String> {
+    Ok(db::recordings_dir(app)?.join(validated_transcript_subpath(transcript_path)?))
+}
+
+/// `history.audio_path` → 磁盘上的绝对路径。
+pub(crate) fn recording_file<R: Runtime>(
+    app: &AppHandle<R>,
+    audio_path: &str,
+) -> Result<PathBuf, String> {
+    let sub = crate::audio::validated_recording_subpath(audio_path)?;
+    Ok(db::recordings_dir(app)?.join(sub))
 }
 
 fn validated_meeting_id(id: &str) -> Result<(), String> {

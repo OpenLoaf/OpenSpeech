@@ -25,5 +25,5 @@ mod tests;
 
 pub use provider::{
     MeetingAsrProvider, MeetingEvent, MeetingProviderCapabilities, MeetingProviderError,
-    MeetingSession, MeetingSessionConfig,
+    MeetingSegment, MeetingSession, MeetingSessionConfig,
 };

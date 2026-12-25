@@ -11,11 +11,9 @@ use std::num::{NonZeroU8, NonZeroU32};
 use std::path::PathBuf;
 
 use serde::Serialize;
-use tauri::{AppHandle, Runtime};
 use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoder, VorbisEncoderBuilder};
 
-use crate::audio::is_valid_date_segment;
-use crate::db;
+use super::transcript::{Anchor, SpeakerMerge};
 use crate::meetings::SegmentPayload;
 
 // audio fanout 已 downmix + resample 到 16k mono，writer 不再做转换。
@@ -26,28 +24,56 @@ const ENCODE_BLOCK_FRAMES: usize = 1024;
 // 0.4 ≈ 96 kbps mono，人声完全够；100 分钟约 48 MB。
 const OGG_QUALITY: f32 = 0.4;
 
-fn validate_id_date(meeting_id: &str, date: &str) -> Result<(), String> {
-    if !is_valid_date_segment(date) {
-        return Err(format!("invalid date format (need yyyy-MM-dd): {date}"));
+/// 16k 单声道 OGG Vorbis 编码器：攒够一块再编，长短不一的输入随便喂。
+pub(super) struct OggEncoder<W: Write> {
+    encoder: VorbisEncoder<W>,
+    pending: Vec<f32>,
+}
+
+impl<W: Write> OggEncoder<W> {
+    pub(super) fn new(sink: W) -> Result<Self, String> {
+        let sr = NonZeroU32::new(MEETING_SAMPLE_RATE).unwrap();
+        let ch = NonZeroU8::new(MEETING_CHANNELS as u8).unwrap();
+        let encoder = VorbisEncoderBuilder::new(sr, ch, sink)
+            .map_err(|e| format!("VorbisEncoderBuilder::new: {e}"))?
+            .bitrate_management_strategy(VorbisBitrateManagementStrategy::QualityVbr {
+                target_quality: OGG_QUALITY,
+            })
+            .build()
+            .map_err(|e| format!("VorbisEncoderBuilder::build: {e}"))?;
+        Ok(Self {
+            encoder,
+            pending: Vec::with_capacity(ENCODE_BLOCK_FRAMES * 2),
+        })
     }
-    if meeting_id.is_empty()
-        || meeting_id.contains('/')
-        || meeting_id.contains('\\')
-        || meeting_id.contains('\0')
-        || meeting_id.contains("..")
-    {
-        return Err(format!("invalid meeting_id: {meeting_id}"));
+
+    pub(super) fn push(&mut self, samples: &[f32]) -> Result<(), String> {
+        self.pending.extend_from_slice(samples);
+        while self.pending.len() >= ENCODE_BLOCK_FRAMES {
+            self.encoder
+                .encode_audio_block([&self.pending[..ENCODE_BLOCK_FRAMES]])
+                .map_err(|e| format!("encode_audio_block: {e}"))?;
+            self.pending.drain(..ENCODE_BLOCK_FRAMES);
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// 编完残块并写入流结束标记，交还 sink。
+    pub(super) fn finish(mut self) -> Result<W, String> {
+        if !self.pending.is_empty() {
+            self.encoder
+                .encode_audio_block([&self.pending])
+                .map_err(|e| format!("encode_audio_block final: {e}"))?;
+        }
+        self.encoder
+            .finish()
+            .map_err(|e| format!("VorbisEncoder::finish: {e}"))
+    }
 }
 
 pub struct MeetingAudioWriter {
-    encoder: VorbisEncoder<BufWriter<File>>,
-    planar_buf: Vec<Vec<f32>>,
+    encoder: OggEncoder<BufWriter<File>>,
     abs_path: PathBuf,
-    rel_path: String,
-    /// 不足 ENCODE_BLOCK_FRAMES 的 leftover，下一帧来了凑齐再 encode。
-    pending: Vec<f32>,
     total_samples: u64,
 }
 
@@ -57,87 +83,39 @@ pub struct MeetingAudioWriter {
 unsafe impl Send for MeetingAudioWriter {}
 
 impl MeetingAudioWriter {
-    pub fn create<R: Runtime>(
-        app: &AppHandle<R>,
-        meeting_id: &str,
-        date: &str,
-    ) -> Result<Self, String> {
-        validate_id_date(meeting_id, date)?;
-
-        let day_dir = db::ensure_recordings_dir(app)?.join(date);
-        std::fs::create_dir_all(&day_dir)
-            .map_err(|e| format!("mkdir {}: {e}", day_dir.display()))?;
-        let abs_path = day_dir.join(format!("{meeting_id}.ogg"));
-        let rel_path = format!("recordings/{date}/{meeting_id}.ogg");
-
-        let sr = NonZeroU32::new(MEETING_SAMPLE_RATE).unwrap();
-        let ch = NonZeroU8::new(MEETING_CHANNELS as u8).unwrap();
+    pub fn create(abs_path: PathBuf) -> Result<Self, String> {
         let file =
             File::create(&abs_path).map_err(|e| format!("create {}: {e}", abs_path.display()))?;
-        let encoder = VorbisEncoderBuilder::new(sr, ch, BufWriter::new(file))
-            .map_err(|e| format!("VorbisEncoderBuilder::new: {e}"))?
-            .bitrate_management_strategy(VorbisBitrateManagementStrategy::QualityVbr {
-                target_quality: OGG_QUALITY,
-            })
-            .build()
-            .map_err(|e| format!("VorbisEncoderBuilder::build: {e}"))?;
-
+        let encoder = OggEncoder::new(BufWriter::new(file))?;
         log::info!("[meetings] audio writer opened: {}", abs_path.display());
         Ok(Self {
             encoder,
-            planar_buf: vec![Vec::with_capacity(ENCODE_BLOCK_FRAMES)],
             abs_path,
-            rel_path,
-            pending: Vec::with_capacity(ENCODE_BLOCK_FRAMES * 2),
             total_samples: 0,
         })
     }
 
     /// 把 fanout 来的 16k mono PCM16 LE bytes 编码追加到 OGG。
     pub fn push_pcm16(&mut self, pcm16: &[u8]) -> Result<(), String> {
-        let sample_count = pcm16.len() / 2;
-        if sample_count == 0 {
-            return Ok(());
-        }
-        self.total_samples += sample_count as u64;
-
-        self.pending.reserve(sample_count);
-        let mut i = 0;
-        while i + 1 < pcm16.len() {
-            let s = i16::from_le_bytes([pcm16[i], pcm16[i + 1]]) as f32 / i16::MAX as f32;
-            self.pending.push(s);
-            i += 2;
-        }
-
-        while self.pending.len() >= ENCODE_BLOCK_FRAMES {
-            self.planar_buf[0].clear();
-            self.planar_buf[0].extend(self.pending.drain(..ENCODE_BLOCK_FRAMES));
-            self.encoder
-                .encode_audio_block(&self.planar_buf)
-                .map_err(|e| format!("encode_audio_block: {e}"))?;
-        }
-        Ok(())
+        let samples: Vec<f32> = pcm16
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32)
+            .collect();
+        self.total_samples += samples.len() as u64;
+        self.encoder.push(&samples)
     }
 
-    /// 把 pending 残块 flush 出去，调 finish() 写 EOS page，返回 history.audio_path。
-    pub fn finalize(mut self) -> Result<String, String> {
-        if !self.pending.is_empty() {
-            self.planar_buf[0].clear();
-            self.planar_buf[0].extend(self.pending.drain(..));
-            self.encoder
-                .encode_audio_block(&self.planar_buf)
-                .map_err(|e| format!("encode_audio_block final: {e}"))?;
-        }
-        self.encoder
-            .finish()
-            .map_err(|e| format!("VorbisEncoder::finish: {e}"))?;
+    /// 把残块 flush 出去并写 EOS page。
+    pub fn finalize(self) -> Result<(), String> {
+        let mut file = self.encoder.finish()?;
+        file.flush().map_err(|e| format!("flush audio: {e}"))?;
         log::info!(
             "[meetings] audio finalized: {} ({} samples ≈ {}ms)",
             self.abs_path.display(),
             self.total_samples,
             self.total_samples * 1000 / MEETING_SAMPLE_RATE as u64,
         );
-        Ok(self.rel_path)
+        Ok(())
     }
 
     /// 已写入 OGG 的音频毫秒数（按 16k 采样换算）。worker 用它做 resume/reconnect
@@ -145,10 +123,6 @@ impl MeetingAudioWriter {
     /// 不含尾部静音会越攒越早。
     pub fn written_ms(&self) -> u64 {
         self.total_samples * 1000 / MEETING_SAMPLE_RATE as u64
-    }
-
-    pub fn rel_path(&self) -> &str {
-        &self.rel_path
     }
 }
 
@@ -168,43 +142,53 @@ struct TranscriptLine<'a> {
 pub struct MeetingTranscriptAppender {
     file: BufWriter<File>,
     abs_path: PathBuf,
-    rel_path: String,
     /// 已写入的 final 段数，仅用于 finalize 日志。
     written: u32,
 }
 
 impl MeetingTranscriptAppender {
-    pub fn create<R: Runtime>(
-        app: &AppHandle<R>,
-        meeting_id: &str,
-        date: &str,
-    ) -> Result<Self, String> {
-        validate_id_date(meeting_id, date)?;
-
-        let day_dir = db::ensure_recordings_dir(app)?.join(date);
-        std::fs::create_dir_all(&day_dir)
-            .map_err(|e| format!("mkdir {}: {e}", day_dir.display()))?;
-        let abs_path = day_dir.join(format!("{meeting_id}.jsonl"));
-        let rel_path = format!("recordings/{date}/{meeting_id}.jsonl");
-
-        // truncate=true：同 meeting_id 重启视为新会议；会议恢复（resume）走另一个路径，
-        // 不在这里 reopen 同一文件。
+    /// `append` = 继续录制，接在原逐字稿后面；否则同 id 的旧文件清空重写。
+    pub fn open(abs_path: PathBuf, append: bool) -> Result<Self, String> {
         let file = OpenOptions::new()
             .create(true)
             .write(true)
-            .truncate(true)
+            .append(append)
+            .truncate(!append)
             .open(&abs_path)
-            .map_err(|e| format!("create {}: {e}", abs_path.display()))?;
+            .map_err(|e| format!("open {}: {e}", abs_path.display()))?;
         log::info!(
-            "[meetings] transcript writer opened: {}",
+            "[meetings] transcript writer opened: {} append={append}",
             abs_path.display()
         );
-        Ok(Self {
+        let mut writer = Self {
             file: BufWriter::new(file),
             abs_path,
-            rel_path,
             written: 0,
-        })
+        };
+        if append {
+            // 上次若在写到一半时断电，末行没有换行符；先补一个，免得和新的一行粘在一起。
+            // 正常情况下多出的空行读取时会跳过。
+            writer.write_line("")?;
+        }
+        Ok(writer)
+    }
+
+    fn write_line(&mut self, line: &str) -> Result<(), String> {
+        writeln!(self.file, "{line}").map_err(|e| format!("write: {e}"))?;
+        self.file.flush().map_err(|e| format!("flush: {e}"))
+    }
+
+    fn write_json(&mut self, value: &impl Serialize) -> Result<(), String> {
+        let json = serde_json::to_string(value).map_err(|e| format!("serialize: {e}"))?;
+        self.write_line(&json)
+    }
+
+    pub(super) fn append_anchor(&mut self, anchor: Anchor) -> Result<(), String> {
+        self.write_json(&serde_json::json!({ "anchor": anchor }))
+    }
+
+    pub(super) fn append_speaker_merge(&mut self, merge: SpeakerMerge) -> Result<(), String> {
+        self.write_json(&serde_json::json!({ "speakerMerge": merge }))
     }
 
     /// 每段 final 写一行 + flush——会议中途强退也保住已识别段。
@@ -216,24 +200,18 @@ impl MeetingTranscriptAppender {
             start_ms: seg.start_ms,
             end_ms: seg.end_ms,
         };
-        let json = serde_json::to_string(&line).map_err(|e| format!("serialize: {e}"))?;
-        writeln!(self.file, "{json}").map_err(|e| format!("write: {e}"))?;
-        self.file.flush().map_err(|e| format!("flush: {e}"))?;
+        self.write_json(&line)?;
         self.written += 1;
         Ok(())
     }
 
-    pub fn finalize(mut self) -> Result<String, String> {
+    pub fn finalize(mut self) -> Result<(), String> {
         self.file.flush().map_err(|e| format!("flush final: {e}"))?;
         log::info!(
             "[meetings] transcript finalized: {} ({} segments)",
             self.abs_path.display(),
             self.written,
         );
-        Ok(self.rel_path)
-    }
-
-    pub fn rel_path(&self) -> &str {
-        &self.rel_path
+        Ok(())
     }
 }

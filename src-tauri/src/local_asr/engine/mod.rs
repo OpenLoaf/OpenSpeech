@@ -72,6 +72,9 @@ pub fn load(
             tail_padding_ms,
             threads,
         )?),
+        EngineSpec::SpeakerEmbedding => {
+            return Err(LocalAsrError::Load("not a speech recognition model".into()));
+        }
     })
 }
 
@@ -206,7 +209,10 @@ mod tests {
             joiner,
             tokens,
             tail_padding_ms,
-        } = spec.engine;
+        } = spec.engine
+        else {
+            unreachable!("catalog only lists recognition models")
+        };
         let load_dir = |d: &Path| -> Result<SharedEngine, LocalAsrError> {
             Ok(Arc::new(sherpa_transducer::SherpaTransducerEngine::load(
                 spec.id,

@@ -50,6 +50,7 @@ use vorbis_rs::{VorbisBitrateManagementStrategy, VorbisEncoderBuilder};
 use zeroize::Zeroizing;
 
 use crate::db;
+use crate::meetings::StreamResampler;
 
 // cpal 0.17 把 DeviceTrait::name() 标记为 deprecated，推荐改用 description().name()。
 // 默认实现等价（self.description().map(|d| d.name().to_string())），所以替换后
@@ -390,9 +391,6 @@ fn push_samples(data: &[f32]) {
     }
 }
 
-/// 服务端 realtimeAsr 固定按 16kHz pcm16 解码——任何源采样率必须先重采样。
-const STT_TARGET_SAMPLE_RATE: u32 = 16_000;
-
 // 预处理、下混和 VAD 都以完整的交错帧为单位。内置麦克风可能报告 3 声道，
 // 直接按 1024 个样本切块会拆开帧，让后续块把不同时间点的采样混在一起。
 fn input_chunk_samples(channels: u16) -> usize {
@@ -422,10 +420,11 @@ fn keeps_three_channel_frames_aligned_during_preprocessing() {
 /// `stt::try_send_audio_pcm16`。stt 内部走 mpsc 进 worker 线程，跟 audio
 /// callback 解耦（SDK 的 `RealtimeSession` 自身不 Sync，不能跨线程共享）。
 ///
-/// 多声道按算术平均下混；重采样用最朴素的线性插值（单帧无状态，会在 chunk
-/// 边界丢 0~1 个采样 ≈ <0.1ms，对识别率影响可忽略）。无激活 session 时
-/// `try_send_audio_pcm16` 内部 try_lock 短路返回，零开销。
-fn push_to_stt_pcm16(data: &[f32], channels: u16, src_rate: u32) {
+/// 多声道按算术平均下混。`resampler` 必须跟着输入流走、跨 chunk 复用：以前每个 chunk
+/// 单独插值并向下取整，48k 立体声每块丢 0.67 个采样，会议录音因此固定短 0.4%
+/// （33 分钟差 8 秒），时间轴越录越偏。无激活 session 时 `try_send_audio_pcm16`
+/// 内部 try_lock 短路返回，零开销。
+fn push_to_stt_pcm16(data: &[f32], channels: u16, resampler: &mut StreamResampler) {
     let ch = channels.max(1) as usize;
     let frames = data.len() / ch;
     if frames == 0 {
@@ -436,39 +435,17 @@ fn push_to_stt_pcm16(data: &[f32], channels: u16, src_rate: u32) {
     let mono: Vec<f32> = if ch == 1 {
         data[..frames].to_vec()
     } else {
-        let mut out = Vec::with_capacity(frames);
-        for f in 0..frames {
-            let start = f * ch;
-            let mut sum = 0.0f32;
-            for c in 0..ch {
-                sum += data[start + c];
-            }
-            out.push(sum / ch as f32);
-        }
-        out
+        data.chunks_exact(ch)
+            .map(|frame| frame.iter().sum::<f32>() / ch as f32)
+            .collect()
     };
 
-    // 2) 线性插值重采样到 16k（src_rate == 16k 时跳过）
-    let resampled: Vec<f32> = if src_rate == STT_TARGET_SAMPLE_RATE {
-        mono
-    } else {
-        let ratio = src_rate as f64 / STT_TARGET_SAMPLE_RATE as f64;
-        let dst_len = (mono.len() as f64 / ratio).floor() as usize;
-        if dst_len == 0 {
-            return;
-        }
-        let last = mono.len() - 1;
-        let mut out = Vec::with_capacity(dst_len);
-        for i in 0..dst_len {
-            let src_idx = i as f64 * ratio;
-            let lo = src_idx.floor() as usize;
-            let hi = (lo + 1).min(last);
-            let frac = src_idx - lo as f64;
-            let s = mono[lo] as f64 * (1.0 - frac) + mono[hi] as f64 * frac;
-            out.push(s as f32);
-        }
-        out
-    };
+    // 2) 重采样到 16k
+    let mut resampled = Vec::with_capacity(frames + 1);
+    resampler.process(&mono, &mut resampled);
+    if resampled.is_empty() {
+        return;
+    }
 
     // 3) f32 → i16 LE bytes
     let mut bytes = Vec::with_capacity(resampled.len() * 2);
@@ -1138,6 +1115,7 @@ fn spawn_monitor_thread<R: Runtime>(
                     let mut filter = VoiceBandFilter::new(cb_sample_rate as f32);
                     let mut vad_gate = VadGate::new();
                     let mut preproc = Preprocessor::new(cb_sample_rate as f32, cb_channels);
+                    let mut resampler = StreamResampler::new(cb_sample_rate);
                     let voice_marker_cb = voice_marker.clone();
                     let mut buf = vec![0.0; chunk_samples];
                     device.build_input_stream(
@@ -1151,7 +1129,7 @@ fn spawn_monitor_thread<R: Runtime>(
                                 let slice = &mut buf[..chunk.len()];
                                 preproc.process_in_place(slice);
                                 push_samples(slice);
-                                push_to_stt_pcm16(slice, cb_channels, cb_sample_rate);
+                                push_to_stt_pcm16(slice, cb_channels, &mut resampler);
                                 vad_gate.feed(
                                     slice,
                                     cb_channels,
@@ -1169,6 +1147,7 @@ fn spawn_monitor_thread<R: Runtime>(
                     let mut filter = VoiceBandFilter::new(cb_sample_rate as f32);
                     let mut vad_gate = VadGate::new();
                     let mut preproc = Preprocessor::new(cb_sample_rate as f32, cb_channels);
+                    let mut resampler = StreamResampler::new(cb_sample_rate);
                     let voice_marker_cb = voice_marker.clone();
                     let mut buf = vec![0.0; chunk_samples];
                     device.build_input_stream(
@@ -1187,7 +1166,7 @@ fn spawn_monitor_thread<R: Runtime>(
                                 }
                                 preproc.process_in_place(slice);
                                 push_samples(slice);
-                                push_to_stt_pcm16(slice, cb_channels, cb_sample_rate);
+                                push_to_stt_pcm16(slice, cb_channels, &mut resampler);
                                 vad_gate.feed(
                                     slice,
                                     cb_channels,
@@ -1206,6 +1185,7 @@ fn spawn_monitor_thread<R: Runtime>(
                     let mut filter = VoiceBandFilter::new(cb_sample_rate as f32);
                     let mut vad_gate = VadGate::new();
                     let mut preproc = Preprocessor::new(cb_sample_rate as f32, cb_channels);
+                    let mut resampler = StreamResampler::new(cb_sample_rate);
                     let voice_marker_cb = voice_marker.clone();
                     let mut buf = vec![0.0; chunk_samples];
                     device.build_input_stream(
@@ -1223,7 +1203,7 @@ fn spawn_monitor_thread<R: Runtime>(
                                 }
                                 preproc.process_in_place(slice);
                                 push_samples(slice);
-                                push_to_stt_pcm16(slice, cb_channels, cb_sample_rate);
+                                push_to_stt_pcm16(slice, cb_channels, &mut resampler);
                                 vad_gate.feed(
                                     slice,
                                     cb_channels,
@@ -1356,6 +1336,9 @@ fn spawn_monitor_thread<R: Runtime>(
 /// 白白关掉，所以放宽到 3s。
 const STREAM_READY_TIMEOUT: Duration = Duration::from_millis(3000);
 
+/// 串行化所有「打开输入流」的路径，理由见 `start_input`。
+static START_LOCK: Mutex<()> = Mutex::new(());
+
 #[track_caller]
 pub fn start<R: Runtime>(app: AppHandle<R>, device_name: Option<String>) -> Result<(), String> {
     start_input(app, device_name, false)
@@ -1380,7 +1363,6 @@ fn start_input<R: Runtime>(
     // 全局 stream_info 清成 None；存活线程仍让快速路径判 alive，之后每次开录都报
     // "audio stream not running" 直到重启。串行后第二个调用必然落到快速路径。
     // stop / force_stop 不取这把锁，start 内部调 force_stop 不会死锁。
-    static START_LOCK: Mutex<()> = Mutex::new(());
     let _serial = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // 僵尸自愈：thread 已 finished 但 ref_count > 0，是上轮 audio 线程因 cpal error /
@@ -1485,6 +1467,53 @@ fn start_input<R: Runtime>(
         }
     );
     Ok(())
+}
+
+/// 会议进行中麦克风断流（设备被拔 / 被系统抢占 / HAL 卡死不回调）后重开输入流。
+///
+/// 引用计数保持不变：流是会议已经持有的那一份，只是换一条新的。原设备已不在时
+/// `spawn_monitor_thread` 会落到系统默认输入。与 `start_input` 不同，失败不弹提示——
+/// 调用方会定时重试，由会议界面统一显示「麦克风中断」。
+pub(crate) fn restart_meeting_input<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let _serial = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (old_tx, old_th, device) = {
+        let mut guard = monitor().lock().expect("monitor mutex poisoned");
+        (
+            guard.stop_tx.take(),
+            guard.thread.take(),
+            guard.current_device.clone(),
+        )
+    };
+    if let Some(tx) = old_tx {
+        let _ = tx.send(());
+    }
+    if let Some(th) = old_th {
+        let _ = th.join();
+    }
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    let (stop_tx, th) = spawn_monitor_thread(app, device, ready_tx);
+    let ready = ready_rx
+        .recv_timeout(STREAM_READY_TIMEOUT)
+        .unwrap_or_else(|e| Err(format!("audio stream not ready: {e}")));
+
+    // 判断与登记放在同一次持锁里：会议的暂停 / 结束都是先改会议状态、再释放麦克风引用。
+    // 这里若看到「仍在录」，随后的释放一定能停掉新流；若看到已停，新流没人会来关，
+    // 必须就地关掉，否则状态栏麦克风指示一直亮。
+    let mut guard = monitor().lock().expect("monitor mutex poisoned");
+    if ready.is_ok() && crate::meetings::is_capturing() {
+        if guard.meeting_ref_count == 0 {
+            guard.meeting_ref_count = 1;
+            guard.ref_count += 1;
+        }
+        guard.stop_tx = Some(stop_tx);
+        guard.thread = Some(th);
+        return Ok(());
+    }
+    drop(guard);
+    let _ = stop_tx.send(());
+    let _ = th.join();
+    ready.and(Err("meeting no longer capturing".into()))
 }
 
 pub fn stop() {

@@ -310,6 +310,14 @@ fn install_from_archive(
             let decoder = bzip2::read::BzDecoder::new(std::io::BufReader::new(f));
             extract_selected(tar::Archive::new(decoder), spec, &extract_dir)?;
         }
+        ArchiveFormat::SingleFile => {
+            let name = spec
+                .files
+                .first()
+                .ok_or_else(|| LocalAsrError::Extract("no file listed".into()))?;
+            std::fs::rename(archive, extract_dir.join(name))
+                .map_err(|e| LocalAsrError::Extract(format!("move {name}: {e}")))?;
+        }
     }
 
     let missing: Vec<_> = spec

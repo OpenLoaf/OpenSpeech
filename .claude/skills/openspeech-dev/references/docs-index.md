@@ -11,6 +11,7 @@
 | 历史记录 + SQLite schema | `docs/history.md` |
 | 词条（代码里叫 dictionary）+ hints | `docs/dictionary.md` |
 | 语言学习：译文面板 / 点词 / 朗读 / 学习字典 | `docs/language-learning.md` |
+| 会议自动认人：声纹 / 说话人编号合并 / 学习与删除 | `docs/voiceprint.md` |
 | 设置页任一项 | `docs/settings.md` |
 | 数据流 / 本地存储 / 上传边界 | `docs/privacy.md` |
 | 麦克风 / 辅助功能 / Wayland 等权限 | `docs/permissions.md` |

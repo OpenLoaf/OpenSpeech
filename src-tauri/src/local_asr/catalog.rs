@@ -25,11 +25,16 @@ pub enum EngineSpec {
         /// 会丢掉句尾，所以按模型的 chunk 大小给，换模型必须一起改。
         tail_padding_ms: u32,
     },
+    /// 说话人声纹提取。不是识别模型、不进 CATALOG，只借用下载 / 安装这套机制，
+    /// 规格与推理都在 `crate::voiceprint`。
+    SpeakerEmbedding,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum ArchiveFormat {
     TarBz2,
+    /// 不是归档，下载下来就是模型文件本身（spec.files 只有一项）。
+    SingleFile,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -165,7 +170,10 @@ mod tests {
                 joiner,
                 tokens,
                 tail_padding_ms: _,
-            } = m.engine;
+            } = m.engine
+            else {
+                panic!("{}: not a speech recognition model", m.id);
+            };
             for f in [encoder, decoder, joiner, tokens] {
                 assert!(m.files.contains(&f), "{}: {f} not in files", m.id);
             }

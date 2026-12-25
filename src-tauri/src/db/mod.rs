@@ -427,5 +427,37 @@ ALTER TABLE history ADD COLUMN learning_text TEXT;
             sql: "ALTER TABLE learning_words ADD COLUMN roots TEXT;",
             kind: MigrationKind::Up,
         },
+        // v25：会议说话人声纹，只存本机。
+        // - voice_people：认识的人。aliases = 同一个人的其它写法（JSON 数组），合并 / 改名
+        //   时留下，会议里再写到任一写法都归到同一个人。
+        // - voice_samples：每人在每场会议里的一份声纹。model 不同的向量不能互比，换模型后
+        //   旧样本不再参与匹配。会议删除后样本保留，由用户在「说话人」里单独管理。
+        // - history.speaker_auto_json：speaker_names_json 里哪些编号的名字是自动认出来的
+        //   （JSON 数组）；用户亲手改过的不在其中，也只有那些会用来学声纹。
+        Migration {
+            version: 25,
+            description: "create_voiceprints",
+            sql: r#"
+CREATE TABLE IF NOT EXISTS voice_people (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    aliases    TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS voice_samples (
+    meeting_id TEXT NOT NULL,
+    speaker_id INTEGER NOT NULL,
+    person_id  TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    embedding  BLOB NOT NULL,
+    seconds    REAL NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (meeting_id, speaker_id)
+);
+CREATE INDEX IF NOT EXISTS idx_voice_samples_person ON voice_samples(person_id);
+ALTER TABLE history ADD COLUMN speaker_auto_json TEXT;
+"#,
+            kind: MigrationKind::Up,
+        },
     ]
 }
