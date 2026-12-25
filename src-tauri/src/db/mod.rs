@@ -420,5 +420,12 @@ ALTER TABLE history ADD COLUMN learning_text TEXT;
 "#,
             kind: MigrationKind::Up,
         },
+        // v24：单词的词根拆解。NULL = 加这一列之前查的词，下次点到时补查；空串 = 没有可拆的。
+        Migration {
+            version: 24,
+            description: "learning_words_add_roots",
+            sql: "ALTER TABLE learning_words ADD COLUMN roots TEXT;",
+            kind: MigrationKind::Up,
+        },
     ]
 }

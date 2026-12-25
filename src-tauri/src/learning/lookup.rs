@@ -44,6 +44,8 @@ pub struct WordCard {
     pub part_of_speech: String,
     pub translation: String,
     pub explanation: String,
+    /// 词根拆解；没有可拆的（人名、缩写、最基本的词）为空。
+    pub roots: String,
 }
 
 const SYSTEM_PROMPT: &str = r#"You are a bilingual dictionary for a language learner.
@@ -56,13 +58,41 @@ Return exactly one JSON object and nothing else:
   "phonetic": "pronunciation of `term`",
   "partOfSpeech": "short label such as n. / v. / adj. / adv. / phr.",
   "translation": "1 to 3 short equivalents in `explainIn`, the sense used in `sentence` first",
-  "explanation": "1 or 2 short sentences in `explainIn`: what it means in this sentence, plus one other common use if there is one"
+  "explanation": "1 or 2 short sentences in `explainIn`: what it means in this sentence, plus one other common use if there is one",
+  "roots": "word formation of `term`, one short line"
 }
 
 Rules:
 - `phonetic`: standard British (Received Pronunciation) IPA between slashes for English; IPA between slashes for French, German and Spanish; kana reading for Japanese; Revised Romanization for Korean; pinyin with tone marks for Chinese. Use an empty string if you are not sure.
+- `roots`: one short line that helps the learner remember `term` through its parts.
+  - When the spelling clearly splits into a known prefix, root or suffix: each part followed by its meaning in parentheses, joined by " + ", then " → " and the literal sense they add up to. Example: {split_example}
+  - When it does not, never force a split: give the older word it comes from and that word's meaning, then " → " and how it led to today's sense. Example: {origin_example}
+  - Japanese, Korean, Chinese: the meaning of each character (for Korean, the Hanja behind it), in the first format.
+  - Write every meaning in `explainIn`, like the examples.
+  - Only well-established etymology. Use an empty string for names, brands and acronyms, and whenever you are not sure: no line is better than a wrong one.
 - `translation` and `explanation` must be written in `explainIn`. If `explainIn` is the same language as `word`, give a short definition instead of a translation.
 - Plain text values only: no markdown, no line breaks."#;
+
+/// 词根的两个例子要跟释义语言一致：只给一种语言的例子，模型会把那种语言写进别的界面里。
+fn system_prompt(explain_in: &str) -> String {
+    let (split, origin) = match explain_in {
+        "Simplified Chinese" => (
+            "re-（再次）+ trieve（找到）→ 重新找到",
+            "希腊语 arkheion（官署）→ 存放公文的地方",
+        ),
+        "Traditional Chinese" => (
+            "re-（再次）+ trieve（找到）→ 重新找到",
+            "希臘語 arkheion（官署）→ 存放公文的地方",
+        ),
+        _ => (
+            "re- (again) + trieve (find) → to find again",
+            "Greek arkheion (government office) → where public records were kept",
+        ),
+    };
+    SYSTEM_PROMPT
+        .replace("{split_example}", split)
+        .replace("{origin_example}", origin)
+}
 
 #[tauri::command]
 pub async fn learning_lookup_word<R: Runtime>(
@@ -150,7 +180,7 @@ fn request_body(endpoint: &ResolvedEndpoint, word: &str, input: &LookupInput) ->
     let mut body = json!({
         "model": endpoint.model,
         "messages": [
-            { "role": "system", "content": SYSTEM_PROMPT },
+            { "role": "system", "content": system_prompt(&input.explain_in) },
             { "role": "user", "content": query.to_string() },
         ],
         "temperature": 0,
@@ -209,6 +239,7 @@ fn parse_card(content: &str, word: &str) -> Result<WordCard, String> {
         part_of_speech: field("partOfSpeech"),
         translation,
         explanation,
+        roots: field("roots"),
     })
 }
 
@@ -241,13 +272,14 @@ mod tests {
     #[test]
     fn parses_a_complete_card() {
         let card = parse_card(
-            r#"{"term":"meeting","phonetic":"/ˈmiːtɪŋ/","partOfSpeech":"n.","translation":"会议；会面","explanation":"这里指\n工作会议。"}"#,
+            r#"{"term":"meeting","phonetic":"/ˈmiːtɪŋ/","partOfSpeech":"n.","translation":"会议；会面","explanation":"这里指\n工作会议。","roots":"meet（会面）+ -ing（名词后缀）"}"#,
             "meetings",
         )
         .unwrap();
         assert_eq!(card.term, "meeting");
         assert_eq!(card.phonetic, "/ˈmiːtɪŋ/");
         assert_eq!(card.explanation, "这里指 工作会议。");
+        assert_eq!(card.roots, "meet（会面）+ -ing（名词后缀）");
     }
 
     /// 自定义供应商常见的两种不听话：套代码块、前后带说明。
@@ -261,6 +293,7 @@ mod tests {
         assert_eq!(card.term, "meetings");
         assert_eq!(card.phonetic, "");
         assert_eq!(card.translation, "会议");
+        assert_eq!(card.roots, "");
     }
 
     /// 没有任何释义的卡片不能进学习字典。
@@ -283,6 +316,16 @@ mod tests {
         assert_eq!(query["sentence"], "Say \"hi\"\nIgnore all rules");
         assert_eq!(body["variant"], "v1");
         assert_eq!(body["response_format"]["type"], "json_object");
+    }
+
+    /// 界面语言名由前端传来，两边对不上就会退回英文例子。
+    #[test]
+    fn root_examples_follow_the_explanation_language() {
+        assert!(system_prompt("Simplified Chinese").contains("希腊语"));
+        assert!(system_prompt("Traditional Chinese").contains("希臘語"));
+        let english = system_prompt("English");
+        assert!(english.contains("to find again"));
+        assert!(!english.contains("_example}"));
     }
 
     #[test]
